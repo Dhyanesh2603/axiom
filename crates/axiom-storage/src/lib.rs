@@ -15,6 +15,6 @@ pub mod wal;
 pub use error::StorageError;
 pub use manifest::{FrameDescriptor, Manifest, load_latest_manifest, write_manifest};
 pub use segment::{LoadedSegment, read_segment, segment_filename, write_segment};
-pub use store::{RecoveredBatch, RecoveredStorage, StorageManager};
+pub use store::{RecoveredBatch, RecoveredMerge, RecoveredStorage, StorageManager};
 pub use vfs::{MemVfs, OsVfs, Vfs};
 pub use wal::{WAL_FILENAME, Wal, WalRecovery};

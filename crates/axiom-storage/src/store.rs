@@ -4,7 +4,7 @@ use axiom_codec::{
     ByteReader, ByteWriter, CodecError, SymbolTable, WalRecordKind, decode_assertion_block,
     decode_symbol_table_block, encode_assertion_block, encode_symbol_table_block,
 };
-use axiom_core::{Assertion, FrameId, Identity};
+use axiom_core::{Assertion, AssertionId, FrameId, Identity};
 
 use crate::error::StorageError;
 use crate::manifest::{FrameDescriptor, Manifest, load_latest_manifest, write_manifest};
@@ -20,6 +20,15 @@ pub struct RecoveredBatch {
     pub assertions: Vec<Assertion>,
 }
 
+/// Decoded frame merge recovered from a `WalRecordKind::FrameMerge` record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveredMerge {
+    pub lsn: u64,
+    pub target_id: FrameId,
+    pub imported_ids: Vec<AssertionId>,
+    pub resolution_assertions: Vec<Assertion>,
+}
+
 /// Complete recovered state returned by [`StorageManager::open_or_create`].
 #[derive(Debug, Clone)]
 pub struct RecoveredStorage {
@@ -27,6 +36,7 @@ pub struct RecoveredStorage {
     pub segments: Vec<LoadedSegment>,
     pub replayed_batches: Vec<RecoveredBatch>,
     pub replayed_frames: Vec<FrameDescriptor>,
+    pub replayed_merges: Vec<RecoveredMerge>,
     pub wal_truncated_bytes: usize,
 }
 
@@ -83,6 +93,7 @@ impl<V: Vfs> StorageManager<V> {
 
         let mut replayed_batches = Vec::new();
         let mut replayed_frames = Vec::new();
+        let mut replayed_merges = Vec::new();
         for rec in wal_recovery.records {
             if rec.lsn <= manifest.checkpoint_lsn {
                 continue;
@@ -102,8 +113,18 @@ impl<V: Vfs> StorageManager<V> {
                     reader.finish_exact()?;
                     replayed_frames.push(desc);
                 }
-                WalRecordKind::FrameMerge | WalRecordKind::CheckpointMarker => {
-                    // Metadata/marker records handled cleanly during replay.
+                WalRecordKind::FrameMerge => {
+                    let (target_id, imported_ids, resolution_assertions) =
+                        decode_merge_payload(&rec.payload)?;
+                    replayed_merges.push(RecoveredMerge {
+                        lsn: rec.lsn,
+                        target_id,
+                        imported_ids,
+                        resolution_assertions,
+                    });
+                }
+                WalRecordKind::CheckpointMarker => {
+                    // Checkpoint marker record handled cleanly during replay.
                 }
             }
         }
@@ -113,6 +134,7 @@ impl<V: Vfs> StorageManager<V> {
             segments,
             replayed_batches,
             replayed_frames,
+            replayed_merges,
             wal_truncated_bytes: wal_recovery.truncated_bytes,
         };
         Ok((Self { vfs, manifest, wal }, recovered))
@@ -142,6 +164,18 @@ impl<V: Vfs> StorageManager<V> {
         frame.encode_into(&mut writer);
         self.wal
             .append_record(WalRecordKind::FrameCreate, writer.into_bytes())
+    }
+
+    /// Durably appends an atomic `FrameMerge` record capturing imported IDs and
+    /// any synthesized resolution assertions (`target_id | imported_ids | SymbolTableBlock | AssertionBlock`).
+    pub fn commit_frame_merge(
+        &mut self,
+        target_id: FrameId,
+        imported_ids: &[AssertionId],
+        resolution_assertions: &[Assertion],
+    ) -> Result<u64, StorageError> {
+        let payload = encode_merge_payload(target_id, imported_ids, resolution_assertions)?;
+        self.wal.append_record(WalRecordKind::FrameMerge, payload)
     }
 
     /// Seals `assertions` into a new immutable `.axseg` segment, advances and persists `.axman`
@@ -204,6 +238,50 @@ fn decode_batch_payload(payload: &[u8]) -> Result<(FrameId, Vec<Assertion>), Cod
         ));
     }
     Ok((frame_id, assertions))
+}
+
+fn encode_merge_payload(
+    target_id: FrameId,
+    imported_ids: &[AssertionId],
+    resolution_assertions: &[Assertion],
+) -> Result<Vec<u8>, StorageError> {
+    let mut symbols = SymbolTable::new();
+    let assertion_block = encode_assertion_block(resolution_assertions, &mut symbols)?;
+    let sym_block = encode_symbol_table_block(&symbols)?;
+
+    let mut out = ByteWriter::with_capacity(
+        16 + 4 + imported_ids.len() * 16 + sym_block.len() + assertion_block.len(),
+    );
+    out.write_identity(target_id.as_identity());
+    out.write_uvarint(imported_ids.len() as u64);
+    for aid in imported_ids {
+        out.write_identity(aid.as_identity());
+    }
+    out.write_bytes(&sym_block);
+    out.write_bytes(&assertion_block);
+    Ok(out.into_bytes())
+}
+
+fn decode_merge_payload(
+    payload: &[u8],
+) -> Result<(FrameId, Vec<AssertionId>, Vec<Assertion>), CodecError> {
+    let mut reader = ByteReader::new(payload);
+    let target_id = FrameId::from_identity(reader.read_identity()?);
+    let imported_len =
+        usize::try_from(reader.read_uvarint()?).map_err(|_| CodecError::LengthOverflow)?;
+    let mut imported_ids = Vec::with_capacity(imported_len);
+    for _ in 0..imported_len {
+        imported_ids.push(AssertionId::from_identity(reader.read_identity()?));
+    }
+    let rest = reader.remaining_slice();
+    let (symbols, sym_consumed) = decode_symbol_table_block(rest)?;
+    let (resolutions, block_consumed) = decode_assertion_block(&rest[sym_consumed..], &symbols)?;
+    if sym_consumed + block_consumed != rest.len() {
+        return Err(CodecError::TrailingBytes(
+            rest.len() - sym_consumed - block_consumed,
+        ));
+    }
+    Ok((target_id, imported_ids, resolutions))
 }
 
 fn cleanup_temp_files<V: Vfs>(vfs: &V) -> Result<(), StorageError> {
