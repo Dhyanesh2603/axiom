@@ -13,6 +13,10 @@ axiom-codec = { path = "../axiom-codec" }
 axiom-storage = { path = "../axiom-storage" }
 axiom-index = { path = "../axiom-index" }
 axiom-engine = { path = "../axiom-engine" }
+axiom-net = { path = "../axiom-net" }
+
+[dev-dependencies]
+axiom-concurrency = { path = "../axiom-concurrency" }
 
 [lints]
 workspace = true

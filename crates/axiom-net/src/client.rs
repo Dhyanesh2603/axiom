@@ -6,8 +6,9 @@ use axiom_core::{Assertion, FrameId};
 
 use crate::error::NetError;
 use crate::wire::{
-    ServerProfile, WireFrame, WireOp, decode_view_delta, encode_append_batch_payload,
-    encode_frame_pair, read_wire_frame, write_wire_frame,
+    MERKLE_BUCKETS, ServerProfile, WireFrame, WireOp, decode_assertion_list, decode_merkle_digest,
+    decode_view_delta, encode_append_batch_payload, encode_bucket_fetch_req, encode_frame_pair,
+    read_wire_frame, write_wire_frame,
 };
 
 pub struct AxiomClient {
@@ -121,5 +122,40 @@ impl AxiomClient {
         let sid = self.alloc_stream_id();
         let resp = self.call(sid, WireOp::Profile, Vec::new())?;
         ServerProfile::decode(&resp.payload)
+    }
+
+    pub fn get_merkle_digest(
+        &mut self,
+        frame: FrameId,
+    ) -> Result<([u128; MERKLE_BUCKETS], u64), NetError> {
+        let sid = self.alloc_stream_id();
+        let resp = self.call(sid, WireOp::GetMerkleDigest, frame.to_le_bytes().to_vec())?;
+        if resp.op != WireOp::MerkleDigestResp {
+            return Err(NetError::Protocol(format!(
+                "expected MerkleDigestResp, got {:?}",
+                resp.op
+            )));
+        }
+        decode_merkle_digest(&resp.payload)
+    }
+
+    pub fn fetch_bucket_assertions(
+        &mut self,
+        frame: FrameId,
+        bucket_mask: u32,
+    ) -> Result<Vec<Assertion>, NetError> {
+        let sid = self.alloc_stream_id();
+        let resp = self.call(
+            sid,
+            WireOp::FetchBucketAssertions,
+            encode_bucket_fetch_req(frame, bucket_mask),
+        )?;
+        if resp.op != WireOp::BucketAssertionsResp {
+            return Err(NetError::Protocol(format!(
+                "expected BucketAssertionsResp, got {:?}",
+                resp.op
+            )));
+        }
+        decode_assertion_list(&resp.payload)
     }
 }

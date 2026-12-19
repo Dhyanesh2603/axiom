@@ -5,7 +5,7 @@ use axiom_engine::{AxiomEngine, EngineError};
 use axiom_storage::Vfs;
 
 /// Fixed bucket count (32 × 16B = 512 bytes on the wire for full frontier anti-entropy).
-pub const MERKLE_BUCKETS: usize = 32;
+pub use axiom_net::MERKLE_BUCKETS;
 
 /// Compact 512-byte causal-closure fingerprint identifying diverging buckets in O(1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +50,7 @@ impl CausalMerkleDigest {
 /// Returns the deterministic bucket index `[0, MERKLE_BUCKETS)` for an `AssertionId`.
 #[inline]
 pub fn bucket_of(aid: AssertionId) -> usize {
-    (aid.as_identity().as_u128() as usize) & (MERKLE_BUCKETS - 1)
+    axiom_net::merkle_bucket_of(aid)
 }
 
 /// Collects all `AssertionId`s in `fid`'s causal closure falling into `buckets`.
@@ -89,9 +89,6 @@ pub fn export_assertions_topological<V: Vfs>(
 }
 
 #[inline]
-fn mix_u128(mut x: u128) -> u128 {
-    x = x.wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c834);
-    x ^= x >> 64;
-    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9_a24b_4b9a_d17e_3d51);
-    x ^ (x >> 64)
+fn mix_u128(x: u128) -> u128 {
+    axiom_net::merkle_mix_u128(x)
 }

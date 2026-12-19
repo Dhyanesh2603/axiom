@@ -15,8 +15,9 @@ use axiom_storage::Vfs;
 
 use crate::error::NetError;
 use crate::wire::{
-    ServerProfile, WireFrame, WireOp, decode_append_batch_payload, decode_frame_pair,
-    encode_view_delta, read_wire_frame, write_wire_frame,
+    ServerProfile, WireFrame, WireOp, compute_32bucket_digest, decode_append_batch_payload,
+    decode_bucket_fetch_req, decode_frame_pair, encode_assertion_list, encode_merkle_digest,
+    encode_view_delta, merkle_bucket_of, read_wire_frame, write_wire_frame,
 };
 
 /// Multi-threaded TCP server serving `AXNP` v1 clients against a [`ConcurrentAxiom`].
@@ -239,6 +240,49 @@ fn dispatch_frame<V: Vfs + Send + Sync + 'static>(
                 payload: profile.encode(),
             }
         }
+        WireOp::GetMerkleDigest => {
+            if req.payload.len() != 16 {
+                return err_frame("GetMerkleDigest requires 16-byte FrameId".to_owned());
+            }
+            let fid = axiom_core::FrameId::from_le_bytes(
+                req.payload.try_into().expect("16 bytes checked"),
+            );
+            match db.read(|eng| compute_32bucket_digest(eng, fid)) {
+                Ok((buckets, count)) => WireFrame {
+                    stream_id: sid,
+                    op: WireOp::MerkleDigestResp,
+                    payload: encode_merkle_digest(&buckets, count),
+                },
+                Err(e) => err_frame(e.to_string()),
+            }
+        }
+        WireOp::FetchBucketAssertions => match decode_bucket_fetch_req(&req.payload) {
+            Ok((fid, mask)) => {
+                let res = db.read(|eng| {
+                    let (closure, _) = eng.frame_bitmaps(fid).map_err(|e| e.to_string())?;
+                    let mut list = Vec::new();
+                    for seq in closure.iter() {
+                        if let Some(aid) = eng.index().causal.aid_of(seq)
+                            && (mask & (1u32 << merkle_bucket_of(aid))) != 0
+                            && let Some(a) = eng.get_assertion(aid)
+                        {
+                            list.push(a.clone());
+                        }
+                    }
+                    list.sort_by_key(|a| (a.t_assert, a.aid));
+                    encode_assertion_list(&list).map_err(|e| e.to_string())
+                });
+                match res {
+                    Ok(payload) => WireFrame {
+                        stream_id: sid,
+                        op: WireOp::BucketAssertionsResp,
+                        payload,
+                    },
+                    Err(msg) => err_frame(msg),
+                }
+            }
+            Err(e) => err_frame(e.to_string()),
+        },
         other => err_frame(format!("unexpected client op {other:?}")),
     }
 }

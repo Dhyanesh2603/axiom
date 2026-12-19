@@ -9,9 +9,13 @@ use axiom_codec::{
     ByteReader, ByteWriter, SymbolTable, crc32c, decode_assertion_block, decode_symbol_table_block,
     encode_assertion_block, encode_symbol_table_block,
 };
-use axiom_core::{Assertion, FrameId};
+use axiom_core::{Assertion, AssertionId, FrameId};
+use axiom_engine::AxiomEngine;
+use axiom_storage::Vfs;
 
 use crate::error::NetError;
+
+pub const MERKLE_BUCKETS: usize = 32;
 
 pub const WIRE_MAGIC: [u8; 4] = *b"AXNP";
 pub const WIRE_VERSION: u8 = 1;
@@ -33,6 +37,10 @@ pub enum WireOp {
     ViewDeltaPush = 15,
     Profile = 16,
     PollViewDelta = 17,
+    GetMerkleDigest = 18,
+    MerkleDigestResp = 19,
+    FetchBucketAssertions = 20,
+    BucketAssertionsResp = 21,
 }
 
 impl WireOp {
@@ -50,6 +58,10 @@ impl WireOp {
             15 => Ok(Self::ViewDeltaPush),
             16 => Ok(Self::Profile),
             17 => Ok(Self::PollViewDelta),
+            18 => Ok(Self::GetMerkleDigest),
+            19 => Ok(Self::MerkleDigestResp),
+            20 => Ok(Self::FetchBucketAssertions),
+            21 => Ok(Self::BucketAssertionsResp),
             other => Err(NetError::Protocol(format!("unknown wire op {other}"))),
         }
     }
@@ -236,4 +248,95 @@ pub fn decode_view_delta(bytes: &[u8]) -> Result<(u64, u64, u64), NetError> {
     let delta = r.read_u64_le()?;
     r.finish_exact()?;
     Ok((ins, del, delta))
+}
+
+/// Deterministic bucket index `[0, MERKLE_BUCKETS)` shared by `axiom-net` and `axiom-cluster`.
+#[inline]
+pub fn merkle_bucket_of(aid: AssertionId) -> usize {
+    (aid.as_identity().as_u128() as usize) & (MERKLE_BUCKETS - 1)
+}
+
+/// Deterministic 128-bit avalanche mixer shared by `axiom-net` and `axiom-cluster`.
+#[inline]
+pub fn merkle_mix_u128(mut x: u128) -> u128 {
+    x = x.wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c834);
+    x ^= x >> 64;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9_a24b_4b9a_d17e_3d51);
+    x ^ (x >> 64)
+}
+
+/// Computes the 32-bucket order-independent causal Merkle digest for `fid`.
+pub fn compute_32bucket_digest<V: Vfs>(
+    engine: &AxiomEngine<V>,
+    fid: FrameId,
+) -> Result<([u128; MERKLE_BUCKETS], u64), NetError> {
+    let (closure, _) = engine
+        .frame_bitmaps(fid)
+        .map_err(|e| NetError::Remote(e.to_string()))?;
+    let mut buckets = [0u128; MERKLE_BUCKETS];
+    let mut count = 0u64;
+    for seq in closure.iter() {
+        if let Some(aid) = engine.index().causal.aid_of(seq) {
+            let b = merkle_bucket_of(aid);
+            buckets[b] = buckets[b].wrapping_add(merkle_mix_u128(aid.as_identity().as_u128()));
+            count += 1;
+        }
+    }
+    Ok((buckets, count))
+}
+
+pub fn encode_merkle_digest(buckets: &[u128; MERKLE_BUCKETS], count: u64) -> Vec<u8> {
+    let mut w = ByteWriter::with_capacity(MERKLE_BUCKETS * 16 + 8);
+    for &b in buckets {
+        w.write_bytes(&b.to_le_bytes());
+    }
+    w.write_u64_le(count);
+    w.into_bytes()
+}
+
+pub fn decode_merkle_digest(bytes: &[u8]) -> Result<([u128; MERKLE_BUCKETS], u64), NetError> {
+    let mut r = ByteReader::new(bytes);
+    let mut buckets = [0u128; MERKLE_BUCKETS];
+    for slot in &mut buckets {
+        *slot = u128::from_le_bytes(r.read_exact::<16>()?);
+    }
+    let count = r.read_u64_le()?;
+    r.finish_exact()?;
+    Ok((buckets, count))
+}
+
+pub fn encode_bucket_fetch_req(frame_id: FrameId, bucket_mask: u32) -> Vec<u8> {
+    let mut w = ByteWriter::with_capacity(20);
+    w.write_identity(frame_id.as_identity());
+    w.write_u32_le(bucket_mask);
+    w.into_bytes()
+}
+
+pub fn decode_bucket_fetch_req(bytes: &[u8]) -> Result<(FrameId, u32), NetError> {
+    let mut r = ByteReader::new(bytes);
+    let fid = FrameId::from_identity(r.read_identity()?);
+    let mask = r.read_u32_le()?;
+    r.finish_exact()?;
+    Ok((fid, mask))
+}
+
+pub fn encode_assertion_list(assertions: &[Assertion]) -> Result<Vec<u8>, NetError> {
+    let mut symbols = SymbolTable::new();
+    let ablock = encode_assertion_block(assertions, &mut symbols)?;
+    let sblock = encode_symbol_table_block(&symbols)?;
+    let mut w = ByteWriter::with_capacity(sblock.len() + ablock.len());
+    w.write_bytes(&sblock);
+    w.write_bytes(&ablock);
+    Ok(w.into_bytes())
+}
+
+pub fn decode_assertion_list(bytes: &[u8]) -> Result<Vec<Assertion>, NetError> {
+    let (symbols, s_len) = decode_symbol_table_block(bytes)?;
+    let (assertions, a_len) = decode_assertion_block(&bytes[s_len..], &symbols)?;
+    if s_len + a_len != bytes.len() {
+        return Err(NetError::Protocol(
+            "trailing bytes in BucketAssertionsResp".to_owned(),
+        ));
+    }
+    Ok(assertions)
 }

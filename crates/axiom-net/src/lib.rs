@@ -12,6 +12,8 @@ pub use client::AxiomClient;
 pub use error::NetError;
 pub use server::AxiomServer;
 pub use wire::{
-    MAX_WIRE_PAYLOAD_LEN, ServerProfile, WIRE_MAGIC, WIRE_VERSION, WireFrame, WireOp,
-    read_wire_frame, write_wire_frame,
+    MAX_WIRE_PAYLOAD_LEN, MERKLE_BUCKETS, ServerProfile, WIRE_MAGIC, WIRE_VERSION, WireFrame,
+    WireOp, compute_32bucket_digest, decode_assertion_list, decode_bucket_fetch_req,
+    decode_merkle_digest, encode_assertion_list, encode_bucket_fetch_req, encode_merkle_digest,
+    merkle_bucket_of, merkle_mix_u128, read_wire_frame, write_wire_frame,
 };
