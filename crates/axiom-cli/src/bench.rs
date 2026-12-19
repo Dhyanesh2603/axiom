@@ -3,12 +3,15 @@
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use axiom_cluster::{ReplicaNode, sync_frames};
 use axiom_concurrency::ConcurrentAxiom;
 use axiom_core::{
     Assertion, AssertionId, AssertionOp, Atom, FrameId, FrameStack, Identity, KindId, RoleId,
     SlotKeySpec,
 };
 use axiom_engine::{AxiomEngine, EngineConfig};
+use axiom_index::DistanceMetric;
+use axiom_net::{AxiomClient, AxiomServer};
 use axiom_query::{IncrementalView, QueryEngine};
 use axiom_storage::{MemVfs, OsVfs, Vfs, segment_filename};
 
@@ -386,7 +389,108 @@ fn run_bench_with_vfs<V: Vfs>(vfs: V, mode_name: &str, count: usize) -> Result<(
     }
     let refresh_elapsed = refresh_start.elapsed();
 
-    println!("=== Axiom v4 Benchmarks ({mode_name}, count={count}) ===");
+    // 15. v5 Frame-aware VectorIndex ANN top-10 search (500 32-dim embeddings).
+    let mut vec_engine = AxiomEngine::open(
+        MemVfs::new(),
+        EngineConfig::new(Identity::from_label("db:axiom-v5-vec-bench")),
+    )
+    .map_err(|e| e.to_string())?;
+    let v_main = vec_engine.main_frame();
+    let k_emb = KindId::from_label("bench:emb");
+    let r_vec = RoleId::from_label("vec");
+    let mut vec_batch = Vec::with_capacity(500);
+    for i in 0..500u64 {
+        let mut emb = vec![0.0f32; 32];
+        for (d, slot) in emb.iter_mut().enumerate() {
+            *slot = (((i.wrapping_mul(31).wrapping_add(d as u64 * 17)) % 100) as f32) / 100.0;
+        }
+        let ts = vec_engine.clock().tick(1_000 + i);
+        vec_batch.push(
+            Assertion::builder(
+                AssertionId::from_u128(600_000 + i as u128),
+                k_emb,
+                AssertionOp::Assert,
+                ts,
+                actor,
+            )
+            .bind(
+                r_subject,
+                Atom::reference(Identity::from_u128(600_000 + i as u128)),
+            )
+            .bind(r_vec, Atom::vec_f32(emb))
+            .build()
+            .map_err(|e| e.to_string())?,
+        );
+    }
+    vec_engine
+        .append_batch(v_main, &vec_batch)
+        .map_err(|e| e.to_string())?;
+    let q_vec: Vec<f32> = (0..32).map(|d| (d as f32) / 32.0).collect();
+    let ann_runs = 100usize;
+    let ann_start = Instant::now();
+    for _ in 0..ann_runs {
+        let _ = vec_engine
+            .project_nearest(v_main, k_emb, r_vec, &q_vec, 10, DistanceMetric::Cosine)
+            .map_err(|e| e.to_string())?;
+    }
+    let ann_elapsed = ann_start.elapsed();
+
+    // 16. v5 Loopback TCP AXNP wire AQL roundtrips.
+    let net_db = ConcurrentAxiom::open(
+        MemVfs::new(),
+        EngineConfig::new(Identity::from_label("db:axiom-v5-net-bench")),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut server = AxiomServer::bind("127.0.0.1:0", net_db).map_err(|e| e.to_string())?;
+    let mut client = AxiomClient::connect(server.local_addr()).map_err(|e| e.to_string())?;
+    let wire_runs = 100usize;
+    let wire_start = Instant::now();
+    for _ in 0..wire_runs {
+        let _ = client
+            .query_aql(r#"FIND ?s IN "main" WHERE (kind: "q:none", subject: ?s)"#)
+            .map_err(|e| e.to_string())?;
+    }
+    let wire_elapsed = wire_start.elapsed();
+    drop(client);
+    server.shutdown();
+
+    // 17. v5 Merkle-DAG anti-entropy replica sync (50 single-assertion delta rounds).
+    let rep_db_id = Identity::from_label("db:axiom-v5-sync-bench");
+    let mut r_src = ReplicaNode::new(
+        1,
+        AxiomEngine::open(MemVfs::new(), EngineConfig::new(rep_db_id).with_node_id(1))
+            .map_err(|e| e.to_string())?,
+    );
+    let mut r_dst = ReplicaNode::new(
+        2,
+        AxiomEngine::open(MemVfs::new(), EngineConfig::new(rep_db_id).with_node_id(2))
+            .map_err(|e| e.to_string())?,
+    );
+    let r_main = r_src.engine.main_frame();
+    let sync_runs = 50usize;
+    let sync_start = Instant::now();
+    for i in 0..sync_runs {
+        let ts = r_src.engine.clock().tick(10_000 + i as u64);
+        let a = Assertion::builder(
+            AssertionId::from_u128(700_000 + i as u128),
+            k_attr,
+            AssertionOp::Assert,
+            ts,
+            actor,
+        )
+        .bind(
+            r_subject,
+            Atom::reference(Identity::from_u128(700_000 + i as u128)),
+        )
+        .bind(r_value, Atom::int64(i as i64))
+        .build()
+        .map_err(|e| e.to_string())?;
+        r_src.engine.append(r_main, a).map_err(|e| e.to_string())?;
+        let _ = sync_frames(&mut r_dst, &r_src, r_main).map_err(|e| e.to_string())?;
+    }
+    let sync_elapsed = sync_start.elapsed();
+
+    println!("=== Axiom v5 Benchmarks ({mode_name}, count={count}) ===");
     println!(
         "  append (single)    : {:>6} ops in {:>8.2} ms ({:>10.0} ops/s, {:>8.1} us/op)",
         single_count,
@@ -484,6 +588,27 @@ fn run_bench_with_vfs<V: Vfs>(vfs: V, mode_name: &str, count: usize) -> Result<(
         refresh_elapsed.as_secs_f64() * 1000.0,
         refresh_runs as f64 / refresh_elapsed.as_secs_f64().max(1e-9),
         refresh_elapsed.as_secs_f64() * 1_000_000.0 / refresh_runs as f64
+    );
+    println!(
+        "  vector_ann_top10   : {:>6} runs in {:>8.2} ms ({:>10.0} q/s, {:>8.1} us/q)",
+        ann_runs,
+        ann_elapsed.as_secs_f64() * 1000.0,
+        ann_runs as f64 / ann_elapsed.as_secs_f64().max(1e-9),
+        ann_elapsed.as_secs_f64() * 1_000_000.0 / ann_runs as f64
+    );
+    println!(
+        "  tcp_wire_aql       : {:>6} rtt  in {:>8.2} ms ({:>10.0} rtt/s, {:>8.1} us/rtt)",
+        wire_runs,
+        wire_elapsed.as_secs_f64() * 1000.0,
+        wire_runs as f64 / wire_elapsed.as_secs_f64().max(1e-9),
+        wire_elapsed.as_secs_f64() * 1_000_000.0 / wire_runs as f64
+    );
+    println!(
+        "  merkle_replica_sync: {:>6} rnds in {:>8.2} ms ({:>10.0} rnd/s, {:>8.1} us/rnd)",
+        sync_runs,
+        sync_elapsed.as_secs_f64() * 1000.0,
+        sync_runs as f64 / sync_elapsed.as_secs_f64().max(1e-9),
+        sync_elapsed.as_secs_f64() * 1_000_000.0 / sync_runs as f64
     );
     let strata = engine.dual_strata_stats();
     println!(

@@ -18,7 +18,7 @@ fn cli_bench_mem_succeeds() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("Axiom v4 Benchmarks (MemVfs, count=200)"));
+    assert!(stdout.contains("Axiom v5 Benchmarks (MemVfs, count=200)"));
     assert!(stdout.contains("seal_segment"));
 }
 
@@ -109,6 +109,22 @@ fn cli_inspect_and_verify_real_store() {
     );
     let q_stdout = String::from_utf8_lossy(&query_out.stdout);
     assert!(q_stdout.contains("UInt64(5)"), "stdout: {q_stdout}");
+
+    let profile_out = Command::new(AXIOM_BIN)
+        .args(["profile", dir_str])
+        .output()
+        .expect("run axiom profile");
+    assert!(
+        profile_out.status.success(),
+        "profile stderr: {}",
+        String::from_utf8_lossy(&profile_out.stderr)
+    );
+    let p_stdout = String::from_utf8_lossy(&profile_out.stdout);
+    assert!(
+        p_stdout.contains("Axiom Store Profile"),
+        "stdout: {p_stdout}"
+    );
+    assert!(p_stdout.contains("vectors_indexed"), "stdout: {p_stdout}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

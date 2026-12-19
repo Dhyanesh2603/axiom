@@ -19,6 +19,8 @@ axiom-index = { path = "../axiom-index" }
 axiom-engine = { path = "../axiom-engine" }
 axiom-concurrency = { path = "../axiom-concurrency" }
 axiom-query = { path = "../axiom-query" }
+axiom-net = { path = "../axiom-net" }
+axiom-cluster = { path = "../axiom-cluster" }
 axiom-sim = { path = "../axiom-sim" }
 
 [lints]

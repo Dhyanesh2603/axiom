@@ -2,7 +2,9 @@
 
 mod bench;
 mod inspect;
+mod profile;
 mod query;
+mod serve;
 mod sim;
 mod verify;
 
@@ -14,7 +16,9 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  axiom inspect <dir>");
     eprintln!("  axiom verify <dir> [--db-id <label>]");
+    eprintln!("  axiom profile <dir> [--db-id <label>]");
     eprintln!("  axiom query <dir> \"<AQL>\" [--db-id <label>]");
+    eprintln!("  axiom serve <dir> [--addr 127.0.0.1:7420] [--db-id <label>]");
     eprintln!("  axiom bench [--count <n>] [--mode mem|os]");
     eprintln!("  axiom sim [--seeds <n>] [--steps <n>]");
     eprintln!("  axiom --help");
@@ -54,6 +58,22 @@ fn run() -> Result<(), String> {
                 .ok_or_else(|| "usage: axiom verify <dir> [--db-id <label>]".to_owned())?;
             let db_id_label = parse_flag_value(&args[2..], "--db-id")?;
             verify::run_verify(dir, db_id_label.as_deref())
+        }
+        "profile" => {
+            let dir = args
+                .get(1)
+                .ok_or_else(|| "usage: axiom profile <dir> [--db-id <label>]".to_owned())?;
+            let db_id_label = parse_flag_value(&args[2..], "--db-id")?;
+            profile::run_profile(dir, db_id_label.as_deref())
+        }
+        "serve" => {
+            let dir = args.get(1).ok_or_else(|| {
+                "usage: axiom serve <dir> [--addr 127.0.0.1:7420] [--db-id <label>]".to_owned()
+            })?;
+            let addr = parse_flag_value(&args[2..], "--addr")?
+                .unwrap_or_else(|| "127.0.0.1:7420".to_owned());
+            let db_id_label = parse_flag_value(&args[2..], "--db-id")?;
+            serve::run_serve(dir, &addr, db_id_label.as_deref())
         }
         "query" => {
             let dir = args
