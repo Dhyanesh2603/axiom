@@ -1,0 +1,11 @@
+[package]
+name = "axiom-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Pure formal data model, composable frame algebra, projections, and invariant checks for Axiom."
+
+[lints]
+workspace = true

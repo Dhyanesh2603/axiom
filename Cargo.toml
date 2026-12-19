@@ -1,0 +1,15 @@
+[workspace]
+members = [
+    "crates/axiom-core",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/Dhyanesh2603/axiom"
+authors = ["Dhyanesh2603 <dhyanesh263@gmail.com>"]
+
+[workspace.lints.clippy]
+all = "warn"
