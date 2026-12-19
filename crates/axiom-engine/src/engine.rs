@@ -6,10 +6,11 @@ use std::path::Path;
 
 use axiom_cache::{BufferPool, PoolStats};
 use axiom_core::{
-    Assertion, AssertionId, AssertionOp, Atom, AxiomError, CausalFrontier, DocumentProjection,
-    Frame, FrameDiff, FrameId, HlcClock, HlcTimestamp, Identity, KindId, LatticeOp, Literal,
-    MergeReport, MetaRecord, PolicyId, PolicyTable, ResolutionPolicy, RoleId, SlotConflict,
-    SlotKey, SlotKeySpec, SlotSchemaRegistry, TimelineEntry, ValidInterval, is_meta_kind,
+    Assertion, AssertionId, AssertionOp, Atom, AxiomError, CausalFrontier, CherryPickReport,
+    DocumentProjection, Frame, FrameDiff, FrameId, FrameStack, HlcClock, HlcTimestamp, Identity,
+    KindId, LatticeOp, Literal, MergePreview, MergeReport, MetaRecord, PlannedResolution, PolicyId,
+    PolicyTable, RebaseReport, ResolutionPolicy, RoleId, SlotConflict, SlotKey, SlotKeySpec,
+    SlotSchemaRegistry, TimelineEntry, ValidInterval, VisibilityScope, is_meta_kind,
 };
 use axiom_index::{CausalBitmap, MultiAxisIndex};
 use axiom_storage::{FrameDescriptor, OsVfs, RecoveredWalOp, StorageManager, Vfs};
@@ -23,6 +24,13 @@ struct FrameCache {
     closure: CausalBitmap,
     superseded: CausalBitmap,
     frontier_tips: BTreeSet<AssertionId>,
+}
+
+struct StackBitmaps<'a> {
+    layer_caches: Vec<&'a FrameCache>,
+    effective_valid: Option<i64>,
+    combined: CausalBitmap,
+    combined_superseded: CausalBitmap,
 }
 
 /// Dual-strata storage summary separating hot active frontier state from cold history.
@@ -929,43 +937,701 @@ impl<V: Vfs> AxiomEngine<V> {
         base_id: FrameId,
         top_id: FrameId,
     ) -> Result<Vec<&Assertion>, EngineError> {
-        let base_valid = self
-            .frames
-            .get(&base_id)
-            .ok_or(AxiomError::FrameNotFound(base_id))?
-            .valid_at;
-        let top_valid = self
-            .frames
-            .get(&top_id)
-            .ok_or(AxiomError::FrameNotFound(top_id))?
-            .valid_at;
-        let effective_valid = top_valid.or(base_valid);
+        let stack = FrameStack::new(base_id).push(top_id);
+        self.stack_active_assertions(&stack, None)
+    }
 
-        let base_set = self.reachable_ids(base_id)?;
-        let top_set = self.reachable_ids(top_id)?;
-        let combined: BTreeSet<AssertionId> = base_set.union(&top_set).copied().collect();
-        let active_combined = self.active_ids_in_closure(&combined, effective_valid);
+    /// **Multi-Layer Frame Stack (`L₀ ⊕ L₁ ⊕ ... ⊕ Lₖ`):** Bitmap-accelerated reality
+    /// composition where higher layers override lower layers on matching keyed `SlotKey`s,
+    /// optionally filtered by a [`VisibilityScope`].
+    pub fn stack_active_assertions(
+        &self,
+        stack: &FrameStack,
+        scope: Option<&VisibilityScope>,
+    ) -> Result<Vec<&Assertion>, EngineError> {
+        let stack_bm = self.prepare_stack_bitmaps(stack)?;
+        let (layer_caches, effective_valid, combined, combined_superseded) = (
+            stack_bm.layer_caches,
+            stack_bm.effective_valid,
+            stack_bm.combined,
+            stack_bm.combined_superseded,
+        );
 
-        let mut overridden_slots: BTreeSet<SlotKey> = BTreeSet::new();
-        for &aid in &active_combined {
-            if top_set.contains(&aid) && !base_set.contains(&aid) {
-                let key = self.slots.slot_key_for(&self.assertions[&aid]);
-                if matches!(key, SlotKey::Keyed { .. }) {
-                    overridden_slots.insert(key);
-                }
+        let mut candidates = Vec::new();
+        let mut max_layer_by_slot: BTreeMap<SlotKey, usize> = BTreeMap::new();
+        for seq in combined.difference_iter(&combined_superseded) {
+            let Some(aid) = self.index.causal.aid_of(seq) else {
+                continue;
+            };
+            let assertion = &self.assertions[&aid];
+            if assertion.op != AssertionOp::Assert {
+                continue;
             }
+            if let Some(t) = effective_valid
+                && !assertion.t_valid.contains(t)
+            {
+                continue;
+            }
+            let intro_layer = introducing_layer(&layer_caches, seq);
+            let key = self.slots.slot_key_for(assertion);
+            if matches!(key, SlotKey::Keyed { .. }) {
+                max_layer_by_slot
+                    .entry(key.clone())
+                    .and_modify(|l| *l = (*l).max(intro_layer))
+                    .or_insert(intro_layer);
+            }
+            candidates.push((assertion, intro_layer, key));
         }
 
         let mut result = Vec::new();
-        for aid in active_combined {
-            let assertion = &self.assertions[&aid];
-            let is_top_local = top_set.contains(&aid) && !base_set.contains(&aid);
-            if !is_top_local && overridden_slots.contains(&self.slots.slot_key_for(assertion)) {
+        for (assertion, intro_layer, key) in candidates {
+            if matches!(key, SlotKey::Keyed { .. })
+                && max_layer_by_slot.get(&key).copied().unwrap_or(intro_layer) > intro_layer
+            {
+                continue;
+            }
+            if scope.is_some_and(|s| !s.matches(assertion)) {
                 continue;
             }
             result.push(assertion);
         }
         Ok(result)
+    }
+
+    /// **Stacked Document Projection:** Indexed entity document projection across a multi-layer
+    /// [`FrameStack`] with exact higher-layer slot override semantics.
+    pub fn project_stack_document(
+        &self,
+        stack: &FrameStack,
+        entity: Identity,
+        scope: Option<&VisibilityScope>,
+    ) -> Result<DocumentProjection, EngineError> {
+        let stack_bm = self.prepare_stack_bitmaps(stack)?;
+        let (layer_caches, effective_valid, combined, combined_superseded) = (
+            stack_bm.layer_caches,
+            stack_bm.effective_valid,
+            stack_bm.combined,
+            stack_bm.combined_superseded,
+        );
+        let subject_role = self.slots.subject_role();
+
+        let mut fields: BTreeMap<(KindId, RoleId), Vec<Atom>> = BTreeMap::new();
+        let mut active_assertions = Vec::new();
+
+        if let Some(candidates) = self.index.identity.lookup(entity) {
+            for &aid in candidates {
+                if !self.is_active_in_stack(
+                    aid,
+                    &layer_caches,
+                    &combined,
+                    &combined_superseded,
+                    effective_valid,
+                    scope,
+                ) {
+                    continue;
+                }
+                let assertion = &self.assertions[&aid];
+                active_assertions.push(aid);
+                for (role, atom) in &assertion.bindings {
+                    if *role == subject_role && atom.as_ref_id() == Some(entity) {
+                        continue;
+                    }
+                    fields
+                        .entry((assertion.kind, *role))
+                        .or_default()
+                        .push(atom.clone());
+                }
+            }
+        }
+
+        Ok(DocumentProjection {
+            entity,
+            frame: stack.top(),
+            fields,
+            active_assertions,
+        })
+    }
+
+    /// **Stacked Hypergraph Projection:** Indexed `(role, atom)` probe across a multi-layer
+    /// [`FrameStack`] with exact higher-layer slot override semantics.
+    pub fn project_stack_hypergraph(
+        &self,
+        stack: &FrameStack,
+        role: RoleId,
+        atom: &Atom,
+        scope: Option<&VisibilityScope>,
+    ) -> Result<Vec<&Assertion>, EngineError> {
+        let stack_bm = self.prepare_stack_bitmaps(stack)?;
+        let (layer_caches, effective_valid, combined, combined_superseded) = (
+            stack_bm.layer_caches,
+            stack_bm.effective_valid,
+            stack_bm.combined,
+            stack_bm.combined_superseded,
+        );
+        let mut matches = Vec::new();
+        if let Some(candidates) = self.index.incidence.lookup_role_atom(role, atom) {
+            for &aid in candidates {
+                if self.is_active_in_stack(
+                    aid,
+                    &layer_caches,
+                    &combined,
+                    &combined_superseded,
+                    effective_valid,
+                    scope,
+                ) {
+                    matches.push(&self.assertions[&aid]);
+                }
+            }
+        }
+        Ok(matches)
+    }
+
+    /// Scoped document projection on a single `Frame`.
+    pub fn project_document_scoped(
+        &self,
+        frame_id: FrameId,
+        entity: Identity,
+        scope: &VisibilityScope,
+    ) -> Result<DocumentProjection, EngineError> {
+        let valid_at = self
+            .frames
+            .get(&frame_id)
+            .ok_or(AxiomError::FrameNotFound(frame_id))?
+            .valid_at;
+        let cache = &self.frame_caches[&frame_id];
+        let subject_role = self.slots.subject_role();
+        let mut fields: BTreeMap<(KindId, RoleId), Vec<Atom>> = BTreeMap::new();
+        let mut active_assertions = Vec::new();
+        if let Some(candidates) = self.index.identity.lookup(entity) {
+            for &aid in candidates {
+                if !self.is_active_in_cache(aid, cache, valid_at) {
+                    continue;
+                }
+                let assertion = &self.assertions[&aid];
+                if !scope.matches(assertion) {
+                    continue;
+                }
+                active_assertions.push(aid);
+                for (role, atom) in &assertion.bindings {
+                    if *role == subject_role && atom.as_ref_id() == Some(entity) {
+                        continue;
+                    }
+                    fields
+                        .entry((assertion.kind, *role))
+                        .or_default()
+                        .push(atom.clone());
+                }
+            }
+        }
+        Ok(DocumentProjection {
+            entity,
+            frame: frame_id,
+            fields,
+            active_assertions,
+        })
+    }
+
+    /// Scoped hypergraph neighborhood projection on a single `Frame`.
+    pub fn project_hypergraph_scoped(
+        &self,
+        frame_id: FrameId,
+        role: RoleId,
+        atom: &Atom,
+        scope: &VisibilityScope,
+    ) -> Result<Vec<&Assertion>, EngineError> {
+        let valid_at = self
+            .frames
+            .get(&frame_id)
+            .ok_or(AxiomError::FrameNotFound(frame_id))?
+            .valid_at;
+        let cache = &self.frame_caches[&frame_id];
+        let mut matches = Vec::new();
+        if let Some(candidates) = self.index.incidence.lookup_role_atom(role, atom) {
+            for &aid in candidates {
+                if self.is_active_in_cache(aid, cache, valid_at) {
+                    let assertion = &self.assertions[&aid];
+                    if scope.matches(assertion) {
+                        matches.push(assertion);
+                    }
+                }
+            }
+        }
+        Ok(matches)
+    }
+
+    /// Read-only dry-run inspecting what [`Self::merge`] would import and how each
+    /// conflicting slot would be resolved without mutating RAM or WAL.
+    pub fn inspect_merge_conflicts(
+        &self,
+        target_id: FrameId,
+        source_id: FrameId,
+    ) -> Result<MergePreview, EngineError> {
+        let target = self
+            .frames
+            .get(&target_id)
+            .ok_or(AxiomError::FrameNotFound(target_id))?;
+        if !self.frames.contains_key(&source_id) {
+            return Err(EngineError::Core(AxiomError::FrameNotFound(source_id)));
+        }
+        let target_policy = target.policy;
+        let target_valid_at = target.valid_at;
+
+        let target_cache = &self.frame_caches[&target_id];
+        let source_cache = &self.frame_caches[&source_id];
+        let would_import: Vec<AssertionId> = source_cache
+            .closure
+            .difference_iter(&target_cache.closure)
+            .filter_map(|seq| self.index.causal.aid_of(seq))
+            .collect();
+
+        let mut combined_bitmap = target_cache.closure.clone();
+        combined_bitmap.union_with(&source_cache.closure);
+        let combined_superseded = self
+            .index
+            .causal
+            .superseded_bitmap_for_closure(&combined_bitmap);
+
+        let mut by_slot: BTreeMap<SlotKey, Vec<AssertionId>> = BTreeMap::new();
+        for seq in combined_bitmap.difference_iter(&combined_superseded) {
+            let Some(aid) = self.index.causal.aid_of(seq) else {
+                continue;
+            };
+            let a = &self.assertions[&aid];
+            if a.op != AssertionOp::Assert {
+                continue;
+            }
+            if let Some(t) = target_valid_at
+                && !a.t_valid.contains(t)
+            {
+                continue;
+            }
+            let key = self.slots.slot_key_for(a);
+            if matches!(key, SlotKey::Keyed { .. }) {
+                by_slot.entry(key).or_default().push(aid);
+            }
+        }
+
+        let mut resolutions = Vec::new();
+        let mut has_strict_conflicts = false;
+        for (slot_key, aids) in by_slot {
+            if aids.len() < 2 {
+                continue;
+            }
+            let mut target_diverged = Vec::new();
+            let mut source_diverged = Vec::new();
+            for aid in aids {
+                let Some(seq) = self.index.causal.seq_of(aid) else {
+                    continue;
+                };
+                let in_target = target_cache.closure.contains(seq);
+                let in_source = source_cache.closure.contains(seq);
+                if in_target && !in_source {
+                    target_diverged.push(aid);
+                } else if in_source && !in_target {
+                    source_diverged.push(aid);
+                }
+            }
+            if target_diverged.is_empty() || source_diverged.is_empty() {
+                continue;
+            }
+            let overlaps = target_diverged.iter().any(|t_id| {
+                source_diverged.iter().any(|s_id| {
+                    intervals_conflict(
+                        self.assertions[t_id].t_valid,
+                        self.assertions[s_id].t_valid,
+                        target_valid_at,
+                    )
+                })
+            });
+            if !overlaps {
+                continue;
+            }
+            let kind = slot_key.kind();
+            let conflict = SlotConflict {
+                kind,
+                target_assertions: target_diverged.clone(),
+                source_assertions: source_diverged.clone(),
+            };
+            match self.policies.resolve(target_policy, kind) {
+                ResolutionPolicy::Strict => {
+                    has_strict_conflicts = true;
+                    resolutions.push(PlannedResolution::StrictConflict(conflict));
+                }
+                ResolutionPolicy::Coexist => {
+                    resolutions.push(PlannedResolution::Coexist(conflict));
+                }
+                ResolutionPolicy::LastWriteWins => {
+                    let winner = target_diverged
+                        .iter()
+                        .chain(source_diverged.iter())
+                        .copied()
+                        .max_by_key(|id| (self.assertions[id].t_assert, *id))
+                        .expect("non-empty conflict set");
+                    resolutions.push(PlannedResolution::LastWriteWins { conflict, winner });
+                }
+                ResolutionPolicy::Lattice(op) => {
+                    resolutions.push(PlannedResolution::Lattice { conflict, op });
+                }
+            }
+        }
+
+        Ok(MergePreview {
+            target: target_id,
+            source: source_id,
+            would_import,
+            resolutions,
+            has_strict_conflicts,
+        })
+    }
+
+    /// Atomically rebases `branch_id \ onto_id` onto `onto_id`, creating a new frame
+    /// `rebased_fid`. Validates every rewritten assertion against a staged cache *before*
+    /// committing `[FrameFork, BatchCommit]` in a single WAL sync — zero side effects on conflict.
+    pub fn rebase(
+        &mut self,
+        branch_id: FrameId,
+        onto_id: FrameId,
+        rebased_fid: FrameId,
+        actor: Identity,
+    ) -> Result<RebaseReport, EngineError> {
+        if self.frames.contains_key(&rebased_fid) {
+            return Err(EngineError::Core(AxiomError::DuplicateFrame(rebased_fid)));
+        }
+        let branch_cache = self
+            .frame_caches
+            .get(&branch_id)
+            .ok_or(AxiomError::FrameNotFound(branch_id))?;
+        let onto_frame = self
+            .frames
+            .get(&onto_id)
+            .ok_or(AxiomError::FrameNotFound(onto_id))?;
+        let onto_policy = onto_frame.policy;
+        let onto_valid_at = onto_frame.valid_at;
+        let onto_cache = self.frame_caches[&onto_id].clone();
+
+        let mut branch_only: Vec<AssertionId> = branch_cache
+            .closure
+            .difference_iter(&onto_cache.closure)
+            .filter_map(|seq| self.index.causal.aid_of(seq))
+            .collect();
+        branch_only.sort_by_key(|id| (self.assertions[id].t_assert, *id));
+
+        let mut rewritten_map: BTreeMap<AssertionId, AssertionId> = BTreeMap::new();
+        for &old_aid in &branch_only {
+            rewritten_map.insert(
+                old_aid,
+                AssertionId::from_label(&format!("axiom:rebase:{rebased_fid}:{old_aid}")),
+            );
+        }
+
+        let mut temp_clock = self.clock.clone();
+        let mut staged_superseded: BTreeSet<AssertionId> = BTreeSet::new();
+        let mut staged_map: BTreeMap<AssertionId, Assertion> = BTreeMap::new();
+        let mut rewritten_vec: Vec<Assertion> = Vec::with_capacity(branch_only.len());
+
+        for old_aid in branch_only {
+            let old = &self.assertions[&old_aid];
+            let new_aid = rewritten_map[&old_aid];
+            if self.assertions.contains_key(&new_aid) || staged_map.contains_key(&new_aid) {
+                return Err(EngineError::Core(AxiomError::DuplicateAssertion(new_aid)));
+            }
+
+            let mut new_supersedes = BTreeSet::new();
+            for &s in &old.supersedes {
+                if let Some(&mapped) = rewritten_map.get(&s) {
+                    new_supersedes.insert(mapped);
+                } else if self
+                    .index
+                    .causal
+                    .seq_of(s)
+                    .is_some_and(|seq| onto_cache.closure.contains(seq))
+                {
+                    new_supersedes.insert(s);
+                }
+            }
+            let mut new_causes = BTreeSet::new();
+            for &c in &old.causes {
+                if let Some(&mapped) = rewritten_map.get(&c) {
+                    new_causes.insert(mapped);
+                } else if self
+                    .index
+                    .causal
+                    .seq_of(c)
+                    .is_some_and(|seq| onto_cache.closure.contains(seq))
+                {
+                    new_causes.insert(c);
+                }
+            }
+
+            let mut ts = temp_clock.tick(temp_clock.current().physical_ms);
+            for parent_id in new_supersedes.iter().chain(new_causes.iter()) {
+                let parent_ts = staged_map
+                    .get(parent_id)
+                    .map(|a| a.t_assert)
+                    .or_else(|| self.index.causal.timestamp_of(*parent_id))
+                    .ok_or(AxiomError::AssertionNotFound(*parent_id))?;
+                if ts <= parent_ts {
+                    ts = temp_clock.observe(parent_ts, ts.physical_ms);
+                }
+            }
+
+            let candidate = Assertion {
+                aid: new_aid,
+                kind: old.kind,
+                op: old.op,
+                bindings: old.bindings.clone(),
+                supersedes: new_supersedes,
+                causes: new_causes,
+                t_valid: old.t_valid,
+                t_assert: ts,
+                provenance: actor,
+            };
+            candidate.validate_local()?;
+
+            if candidate.op == AssertionOp::Assert
+                && self.policies.resolve(onto_policy, candidate.kind) == ResolutionPolicy::Strict
+            {
+                let key = self.slots.slot_key_for(&candidate);
+                if matches!(key, SlotKey::Keyed { .. }) {
+                    let mut conflicts = Vec::new();
+                    if let Some(cands) = self.index.slot.candidates_for(&key) {
+                        for &cand_id in cands {
+                            if candidate.supersedes.contains(&cand_id)
+                                || staged_superseded.contains(&cand_id)
+                            {
+                                continue;
+                            }
+                            let Some(seq) = self.index.causal.seq_of(cand_id) else {
+                                continue;
+                            };
+                            if !onto_cache.closure.contains(seq)
+                                || onto_cache.superseded.contains(seq)
+                            {
+                                continue;
+                            }
+                            let existing = &self.assertions[&cand_id];
+                            if existing.op != AssertionOp::Assert {
+                                continue;
+                            }
+                            if let Some(t) = onto_valid_at
+                                && !existing.t_valid.contains(t)
+                            {
+                                continue;
+                            }
+                            if intervals_conflict(
+                                existing.t_valid,
+                                candidate.t_valid,
+                                onto_valid_at,
+                            ) {
+                                conflicts.push(cand_id);
+                            }
+                        }
+                    }
+                    for (&cand_id, cand) in &staged_map {
+                        if candidate.supersedes.contains(&cand_id)
+                            || staged_superseded.contains(&cand_id)
+                            || cand.op != AssertionOp::Assert
+                        {
+                            continue;
+                        }
+                        if self.slots.slot_key_for(cand) == key
+                            && intervals_conflict(cand.t_valid, candidate.t_valid, onto_valid_at)
+                        {
+                            conflicts.push(cand_id);
+                        }
+                    }
+                    if !conflicts.is_empty() {
+                        return Err(EngineError::Core(AxiomError::StrictSlotConflict {
+                            conflicts: vec![SlotConflict {
+                                kind: candidate.kind,
+                                target_assertions: conflicts,
+                                source_assertions: vec![candidate.aid],
+                            }],
+                        }));
+                    }
+                }
+            }
+
+            staged_superseded.extend(candidate.supersedes.iter().copied());
+            staged_map.insert(new_aid, candidate.clone());
+            rewritten_vec.push(candidate);
+        }
+
+        // Write-Before-Mutate: commit fork + rebased batch atomically in a single WAL sync.
+        let mut entries = Vec::with_capacity(2);
+        entries.push(axiom_storage::encode_fork_wal_entry(
+            rebased_fid,
+            onto_id,
+            onto_policy,
+            onto_valid_at,
+            false,
+        ));
+        if !rewritten_vec.is_empty() {
+            entries.push(axiom_storage::encode_batch_wal_entry(
+                rebased_fid,
+                &rewritten_vec,
+            )?);
+        }
+        self.storage.commit_wal_entries(entries)?;
+
+        self.clock = temp_clock;
+        let cut = CausalFrontier::from_tips(onto_cache.frontier_tips.iter().copied());
+        let mut overlay = BTreeSet::new();
+        let mut new_cache = onto_cache;
+        for assertion in &rewritten_vec {
+            self.index.insert(assertion, &self.slots);
+            self.assertions.insert(assertion.aid, assertion.clone());
+            self.unsealed_assertions.push(assertion.aid);
+            overlay.insert(assertion.aid);
+            apply_assertion_to_cache(&self.index, &mut new_cache, assertion);
+        }
+        self.frames.insert(
+            rebased_fid,
+            Frame {
+                fid: rebased_fid,
+                base: Some(onto_id),
+                cut,
+                overlay,
+                valid_at: onto_valid_at,
+                policy: onto_policy,
+                read_only: false,
+            },
+        );
+        self.frame_caches.insert(rebased_fid, new_cache);
+        self.maybe_auto_seal()?;
+
+        Ok(RebaseReport {
+            branch: branch_id,
+            onto: onto_id,
+            rebased_frame: rebased_fid,
+            replayed_count: rewritten_vec.len(),
+            rewritten_map,
+        })
+    }
+
+    /// Transplants `source_aids` into `target_id` atomically while preserving causal closure
+    /// (Axiom 3), strict conflict detection (Axiom 8), and monotonic HLCs (Axiom 6).
+    pub fn cherry_pick(
+        &mut self,
+        target_id: FrameId,
+        source_aids: &[AssertionId],
+        actor: Identity,
+    ) -> Result<CherryPickReport, EngineError> {
+        let (target_valid_at, target_cache) = {
+            let target = self
+                .frames
+                .get(&target_id)
+                .ok_or(AxiomError::FrameNotFound(target_id))?;
+            if target.read_only {
+                return Err(EngineError::Core(AxiomError::ReadOnlyPinnedFrame(
+                    target_id,
+                )));
+            }
+            (target.valid_at, self.frame_caches[&target_id].clone())
+        };
+
+        let mut ordered: Vec<AssertionId> = Vec::with_capacity(source_aids.len());
+        let mut seen = BTreeSet::new();
+        for &aid in source_aids {
+            if !self.assertions.contains_key(&aid) {
+                return Err(EngineError::Core(AxiomError::AssertionNotFound(aid)));
+            }
+            if seen.insert(aid) {
+                ordered.push(aid);
+            }
+        }
+        ordered.sort_by_key(|id| (self.assertions[id].t_assert, *id));
+
+        let mut picked_map: BTreeMap<AssertionId, AssertionId> = BTreeMap::new();
+        for &old_aid in &ordered {
+            picked_map.insert(
+                old_aid,
+                AssertionId::from_label(&format!("axiom:cherry:{target_id}:{old_aid}")),
+            );
+        }
+
+        let mut temp_clock = self.clock.clone();
+        let mut staged_map: BTreeMap<AssertionId, Assertion> = BTreeMap::new();
+        let mut rewritten = Vec::with_capacity(ordered.len());
+
+        for old_aid in ordered {
+            let old = &self.assertions[&old_aid];
+            let new_aid = picked_map[&old_aid];
+
+            let mut new_causes = BTreeSet::new();
+            for &c in &old.causes {
+                if let Some(&mapped) = picked_map.get(&c) {
+                    new_causes.insert(mapped);
+                } else if self
+                    .index
+                    .causal
+                    .seq_of(c)
+                    .is_some_and(|seq| target_cache.closure.contains(seq))
+                {
+                    new_causes.insert(c);
+                }
+            }
+
+            let mut new_supersedes = BTreeSet::new();
+            for &s in &old.supersedes {
+                if let Some(&mapped) = picked_map.get(&s) {
+                    new_supersedes.insert(mapped);
+                } else if self
+                    .index
+                    .causal
+                    .seq_of(s)
+                    .is_some_and(|seq| target_cache.closure.contains(seq))
+                {
+                    new_supersedes.insert(s);
+                }
+            }
+            // If cherry-picking an update (non-empty original supersedes), supersede any
+            // currently active claim on the same keyed slot in `target_id`.
+            if !old.supersedes.is_empty() {
+                let key = self.slots.slot_key_for(old);
+                if matches!(key, SlotKey::Keyed { .. })
+                    && let Some(cands) = self.index.slot.candidates_for(&key)
+                {
+                    for &cand_id in cands {
+                        if self.is_active_in_cache(cand_id, &target_cache, target_valid_at) {
+                            new_supersedes.insert(cand_id);
+                        }
+                    }
+                }
+            }
+
+            let mut ts = temp_clock.tick(temp_clock.current().physical_ms);
+            for parent_id in new_supersedes.iter().chain(new_causes.iter()) {
+                let parent_ts = staged_map
+                    .get(parent_id)
+                    .map(|a| a.t_assert)
+                    .or_else(|| self.index.causal.timestamp_of(*parent_id))
+                    .ok_or(AxiomError::AssertionNotFound(*parent_id))?;
+                if ts <= parent_ts {
+                    ts = temp_clock.observe(parent_ts, ts.physical_ms);
+                }
+            }
+
+            let candidate = Assertion {
+                aid: new_aid,
+                kind: old.kind,
+                op: old.op,
+                bindings: old.bindings.clone(),
+                supersedes: new_supersedes,
+                causes: new_causes,
+                t_valid: old.t_valid,
+                t_assert: ts,
+                provenance: actor,
+            };
+            staged_map.insert(new_aid, candidate.clone());
+            rewritten.push(candidate);
+        }
+
+        self.append_batch(target_id, &rewritten)?;
+        Ok(CherryPickReport {
+            target: target_id,
+            picked_map,
+        })
     }
 
     /// **Diff (`diff(left, right)`):** Bitwise chunked diff skipping shared `Arc` chunks in O(1)!
@@ -1520,6 +2186,90 @@ impl<V: Vfs> AxiomEngine<V> {
         true
     }
 
+    fn prepare_stack_bitmaps(&self, stack: &FrameStack) -> Result<StackBitmaps<'_>, EngineError> {
+        let mut layer_caches = Vec::with_capacity(stack.layers().len());
+        let mut effective_valid = None;
+        let mut combined = CausalBitmap::new();
+        for &fid in stack.layers() {
+            let frame = self
+                .frames
+                .get(&fid)
+                .ok_or(AxiomError::FrameNotFound(fid))?;
+            if frame.valid_at.is_some() {
+                effective_valid = frame.valid_at;
+            }
+            let cache = &self.frame_caches[&fid];
+            combined.union_with(&cache.closure);
+            layer_caches.push(cache);
+        }
+        let combined_superseded = self.index.causal.superseded_bitmap_for_closure(&combined);
+        Ok(StackBitmaps {
+            layer_caches,
+            effective_valid,
+            combined,
+            combined_superseded,
+        })
+    }
+
+    fn is_active_in_stack(
+        &self,
+        aid: AssertionId,
+        layer_caches: &[&FrameCache],
+        combined: &CausalBitmap,
+        combined_superseded: &CausalBitmap,
+        effective_valid: Option<i64>,
+        scope: Option<&VisibilityScope>,
+    ) -> bool {
+        let Some(seq) = self.index.causal.seq_of(aid) else {
+            return false;
+        };
+        if !combined.contains(seq) || combined_superseded.contains(seq) {
+            return false;
+        }
+        let assertion = &self.assertions[&aid];
+        if assertion.op != AssertionOp::Assert {
+            return false;
+        }
+        if let Some(t) = effective_valid
+            && !assertion.t_valid.contains(t)
+        {
+            return false;
+        }
+        if scope.is_some_and(|s| !s.matches(assertion)) {
+            return false;
+        }
+        let key = self.slots.slot_key_for(assertion);
+        if matches!(key, SlotKey::Keyed { .. }) {
+            let intro_layer = introducing_layer(layer_caches, seq);
+            if let Some(slot_cands) = self.index.slot.candidates_for(&key) {
+                for &other_id in slot_cands {
+                    if other_id == aid {
+                        continue;
+                    }
+                    let Some(other_seq) = self.index.causal.seq_of(other_id) else {
+                        continue;
+                    };
+                    if !combined.contains(other_seq) || combined_superseded.contains(other_seq) {
+                        continue;
+                    }
+                    let other = &self.assertions[&other_id];
+                    if other.op != AssertionOp::Assert {
+                        continue;
+                    }
+                    if let Some(t) = effective_valid
+                        && !other.t_valid.contains(t)
+                    {
+                        continue;
+                    }
+                    if introducing_layer(layer_caches, other_seq) > intro_layer {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     fn is_active_in_closure(
         &self,
         aid: AssertionId,
@@ -1723,6 +2473,15 @@ impl<V: Vfs> AxiomEngine<V> {
             provenance: merger_provenance,
         }))
     }
+}
+
+fn introducing_layer(layer_caches: &[&FrameCache], seq: axiom_index::SeqId) -> usize {
+    for (idx, cache) in layer_caches.iter().enumerate() {
+        if cache.closure.contains(seq) {
+            return idx;
+        }
+    }
+    layer_caches.len().saturating_sub(1)
 }
 
 fn intervals_conflict(a: ValidInterval, b: ValidInterval, valid_at: Option<i64>) -> bool {

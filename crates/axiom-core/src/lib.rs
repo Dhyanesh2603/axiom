@@ -24,7 +24,10 @@ pub use assertion::{Assertion, AssertionBuilder, AssertionOp};
 pub use atom::{Atom, CanonicalF32, CanonicalF64, Literal};
 pub use error::{AxiomError, SlotConflict};
 pub use fabric::{DocumentProjection, FrameDiff, MemoryFabric, MergeReport, TimelineEntry};
-pub use frame::{CausalFrontier, Frame, LatticeOp, PolicyTable, ResolutionPolicy};
+pub use frame::{
+    CausalFrontier, CherryPickReport, Frame, FrameStack, LatticeOp, MergePreview,
+    PlannedResolution, PolicyTable, RebaseReport, ResolutionPolicy, VisibilityScope,
+};
 pub use id::{AssertionId, FrameId, Identity, KindId, PolicyId, RoleId};
 pub use meta::{
     MetaRecord, decode_resolution_policy, decode_slot_key_spec, encode_resolution_policy,

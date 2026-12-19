@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::id::{AssertionId, FrameId, KindId, PolicyId};
+use crate::assertion::Assertion;
+use crate::error::SlotConflict;
+use crate::id::{AssertionId, FrameId, Identity, KindId, PolicyId};
+use crate::time::ValidInterval;
 
 /// A causal cut represented by the minimal set of tip `AssertionId`s.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -117,4 +120,152 @@ pub struct Frame {
     pub valid_at: Option<i64>,
     pub policy: PolicyId,
     pub read_only: bool,
+}
+
+/// Epistemic / provenance / kind / temporal visibility filter evaluated over projections.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VisibilityScope {
+    pub allowed_provenance: Option<BTreeSet<Identity>>,
+    pub denied_provenance: BTreeSet<Identity>,
+    pub allowed_kinds: Option<BTreeSet<KindId>>,
+    pub denied_kinds: BTreeSet<KindId>,
+    pub valid_window: Option<ValidInterval>,
+    pub exclude_meta: bool,
+}
+
+impl VisibilityScope {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn allow_provenance(mut self, actor: Identity) -> Self {
+        self.allowed_provenance
+            .get_or_insert_with(BTreeSet::new)
+            .insert(actor);
+        self
+    }
+
+    pub fn deny_provenance(mut self, actor: Identity) -> Self {
+        self.denied_provenance.insert(actor);
+        self
+    }
+
+    pub fn allow_kind(mut self, kind: KindId) -> Self {
+        self.allowed_kinds
+            .get_or_insert_with(BTreeSet::new)
+            .insert(kind);
+        self
+    }
+
+    pub fn deny_kind(mut self, kind: KindId) -> Self {
+        self.denied_kinds.insert(kind);
+        self
+    }
+
+    pub fn with_valid_window(mut self, window: ValidInterval) -> Self {
+        self.valid_window = Some(window);
+        self
+    }
+
+    pub fn excluding_meta(mut self) -> Self {
+        self.exclude_meta = true;
+        self
+    }
+
+    /// Returns `true` if `assertion` satisfies all scope constraints.
+    pub fn matches(&self, assertion: &Assertion) -> bool {
+        if self.exclude_meta && crate::meta::is_meta_kind(assertion.kind) {
+            return false;
+        }
+        if self.denied_provenance.contains(&assertion.provenance) {
+            return false;
+        }
+        if let Some(allowed) = &self.allowed_provenance
+            && !allowed.contains(&assertion.provenance)
+        {
+            return false;
+        }
+        if self.denied_kinds.contains(&assertion.kind) {
+            return false;
+        }
+        if let Some(allowed) = &self.allowed_kinds
+            && !allowed.contains(&assertion.kind)
+        {
+            return false;
+        }
+        if let Some(window) = self.valid_window
+            && !window.overlaps(assertion.t_valid)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Ordered stack of composable reality layers (`layers[0] ⊕ layers[1] ⊕ ... ⊕ layers[k]`),
+/// where higher layers override lower layers on matching keyed `SlotKey`s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameStack {
+    layers: Vec<FrameId>,
+}
+
+impl FrameStack {
+    pub fn new(base: FrameId) -> Self {
+        Self { layers: vec![base] }
+    }
+
+    pub fn push(mut self, layer: FrameId) -> Self {
+        self.layers.push(layer);
+        self
+    }
+
+    pub fn layers(&self) -> &[FrameId] {
+        &self.layers
+    }
+
+    pub fn top(&self) -> FrameId {
+        *self.layers.last().expect("FrameStack is non-empty")
+    }
+}
+
+/// Classification of how a conflicting logical slot would be handled during a merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlannedResolution {
+    StrictConflict(SlotConflict),
+    LastWriteWins {
+        conflict: SlotConflict,
+        winner: AssertionId,
+    },
+    Coexist(SlotConflict),
+    Lattice {
+        conflict: SlotConflict,
+        op: LatticeOp,
+    },
+}
+
+/// Read-only dry-run preview produced by inspecting a merge before mutating state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergePreview {
+    pub target: FrameId,
+    pub source: FrameId,
+    pub would_import: Vec<AssertionId>,
+    pub resolutions: Vec<PlannedResolution>,
+    pub has_strict_conflicts: bool,
+}
+
+/// Summary returned after atomically rebasing a branch onto another frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebaseReport {
+    pub branch: FrameId,
+    pub onto: FrameId,
+    pub rebased_frame: FrameId,
+    pub replayed_count: usize,
+    pub rewritten_map: BTreeMap<AssertionId, AssertionId>,
+}
+
+/// Summary returned after cherry-picking selected assertions into a target frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CherryPickReport {
+    pub target: FrameId,
+    pub picked_map: BTreeMap<AssertionId, AssertionId>,
 }
