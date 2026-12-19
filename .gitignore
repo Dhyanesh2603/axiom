@@ -1,0 +1,22 @@
+# Rust / Cargo
+/target
+**/*.rs.bk
+Cargo.lock
+
+# IDEs & Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS Files
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Axiom Local Storage & Benchmark Artifacts
+*.axseg
+*.axwal
+*.axman
+/data/
+/benches-out/
