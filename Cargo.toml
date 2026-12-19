@@ -7,6 +7,7 @@ members = [
     "crates/axiom-engine",
     "crates/axiom-sim",
     "crates/axiom-cli",
+    "crates/axiom-cache",
 ]
 resolver = "2"
 

@@ -1,0 +1,14 @@
+[package]
+name = "axiom-cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Byte-budgeted S3-FIFO buffer pool, scan-resistant block cache, and scratch arenas for Axiom."
+
+[dependencies]
+axiom-storage = { path = "../axiom-storage" }
+
+[lints]
+workspace = true
