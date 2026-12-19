@@ -1,0 +1,17 @@
+[package]
+name = "axiom-query"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Native AQL query engine, cost-based WCOJ hypergraph optimizer, vectorized execution, and differential views for Axiom."
+
+[dependencies]
+axiom-core = { path = "../axiom-core" }
+axiom-index = { path = "../axiom-index" }
+axiom-storage = { path = "../axiom-storage" }
+axiom-engine = { path = "../axiom-engine" }
+
+[lints]
+workspace = true

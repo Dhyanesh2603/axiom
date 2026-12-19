@@ -9,6 +9,7 @@ members = [
     "crates/axiom-cli",
     "crates/axiom-cache",
     "crates/axiom-concurrency",
+    "crates/axiom-query",
 ]
 resolver = "2"
 
