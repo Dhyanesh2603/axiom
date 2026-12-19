@@ -6,19 +6,24 @@
 #![forbid(unsafe_code)]
 
 pub mod ast;
+pub mod differential;
 pub mod error;
+pub mod executor;
 pub mod ir;
 pub mod lexer;
 pub mod parser;
 pub mod planner;
 pub mod stats;
+pub mod vectorized;
 pub mod wcoj;
 
 pub use ast::{
     AggFunc, CompareOp, FilterExpr, FilterRhs, FindQuery, FrameExpr, OrderBySpec, PatternAtom,
     PatternTerm, ProjectionItem, QueryStmt,
 };
+pub use differential::{IncrementalView, ViewDelta};
 pub use error::QueryError;
+pub use executor::{QueryEngine, QueryResult};
 pub use ir::{
     IrFilter, IrFilterRhs, IrFrameExpr, IrHypergraphQuery, IrPattern, IrProjection, LogicalPlan,
     lower_to_ir, resolve_frame_id,
@@ -26,4 +31,5 @@ pub use ir::{
 pub use parser::parse_aql;
 pub use planner::{PhysicalOp, PhysicalPlan, plan_query};
 pub use stats::{PatternStats, QueryStats, estimate_query_stats};
+pub use vectorized::{BATCH_SIZE, ColumnBatch, evaluate_aggregates, sort_and_limit};
 pub use wcoj::{eval_compare, execute_wcoj, leapfrog_intersect, wcoj_with_fixed_pattern};
