@@ -10,6 +10,9 @@ pub mod error;
 pub mod ir;
 pub mod lexer;
 pub mod parser;
+pub mod planner;
+pub mod stats;
+pub mod wcoj;
 
 pub use ast::{
     AggFunc, CompareOp, FilterExpr, FilterRhs, FindQuery, FrameExpr, OrderBySpec, PatternAtom,
@@ -21,3 +24,6 @@ pub use ir::{
     lower_to_ir, resolve_frame_id,
 };
 pub use parser::parse_aql;
+pub use planner::{PhysicalOp, PhysicalPlan, plan_query};
+pub use stats::{PatternStats, QueryStats, estimate_query_stats};
+pub use wcoj::{eval_compare, execute_wcoj, leapfrog_intersect, wcoj_with_fixed_pattern};

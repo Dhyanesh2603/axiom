@@ -356,6 +356,18 @@ impl<V: Vfs> AxiomEngine<V> {
         self.buffer_pool.stats()
     }
 
+    /// Returns read-only references to a frame's cached `(closure, superseded)` bitmaps in O(1).
+    pub fn frame_bitmaps(
+        &self,
+        fid: FrameId,
+    ) -> Result<(&CausalBitmap, &CausalBitmap), EngineError> {
+        let cache = self
+            .frame_caches
+            .get(&fid)
+            .ok_or(AxiomError::FrameNotFound(fid))?;
+        Ok((&cache.closure, &cache.superseded))
+    }
+
     /// Returns a dual-strata snapshot separating hot active frontier state from cold history.
     pub fn dual_strata_stats(&self) -> DualStrataStats {
         let mut hot = CausalBitmap::new();
