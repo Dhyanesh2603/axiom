@@ -18,6 +18,7 @@ axiom-storage = { path = "../axiom-storage" }
 axiom-index = { path = "../axiom-index" }
 axiom-engine = { path = "../axiom-engine" }
 axiom-concurrency = { path = "../axiom-concurrency" }
+axiom-query = { path = "../axiom-query" }
 axiom-sim = { path = "../axiom-sim" }
 
 [lints]

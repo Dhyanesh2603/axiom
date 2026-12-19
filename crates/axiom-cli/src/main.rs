@@ -2,6 +2,7 @@
 
 mod bench;
 mod inspect;
+mod query;
 mod sim;
 mod verify;
 
@@ -13,6 +14,7 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  axiom inspect <dir>");
     eprintln!("  axiom verify <dir> [--db-id <label>]");
+    eprintln!("  axiom query <dir> \"<AQL>\" [--db-id <label>]");
     eprintln!("  axiom bench [--count <n>] [--mode mem|os]");
     eprintln!("  axiom sim [--seeds <n>] [--steps <n>]");
     eprintln!("  axiom --help");
@@ -52,6 +54,16 @@ fn run() -> Result<(), String> {
                 .ok_or_else(|| "usage: axiom verify <dir> [--db-id <label>]".to_owned())?;
             let db_id_label = parse_flag_value(&args[2..], "--db-id")?;
             verify::run_verify(dir, db_id_label.as_deref())
+        }
+        "query" => {
+            let dir = args
+                .get(1)
+                .ok_or_else(|| "usage: axiom query <dir> \"<AQL>\" [--db-id <label>]".to_owned())?;
+            let aql = args
+                .get(2)
+                .ok_or_else(|| "usage: axiom query <dir> \"<AQL>\" [--db-id <label>]".to_owned())?;
+            let db_id_label = parse_flag_value(&args[3..], "--db-id")?;
+            query::run_query(dir, aql, db_id_label.as_deref())
         }
         "bench" => {
             let count = match parse_flag_value(&args[1..], "--count")? {

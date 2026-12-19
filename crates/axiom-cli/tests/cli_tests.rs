@@ -18,7 +18,7 @@ fn cli_bench_mem_succeeds() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("Axiom v3 Benchmarks (MemVfs, count=200)"));
+    assert!(stdout.contains("Axiom v4 Benchmarks (MemVfs, count=200)"));
     assert!(stdout.contains("seal_segment"));
 }
 
@@ -93,6 +93,22 @@ fn cli_inspect_and_verify_real_store() {
         String::from_utf8_lossy(&verify_out.stderr)
     );
     assert!(String::from_utf8_lossy(&verify_out.stdout).contains("VERIFICATION PASSED"));
+
+    let query_out = Command::new(AXIOM_BIN)
+        .args([
+            "query",
+            dir_str,
+            r#"FIND COUNT(?s) IN "main" WHERE (kind: "attr:title", subject: ?s, value: ?v)"#,
+        ])
+        .output()
+        .expect("run axiom query");
+    assert!(
+        query_out.status.success(),
+        "query stderr: {}",
+        String::from_utf8_lossy(&query_out.stderr)
+    );
+    let q_stdout = String::from_utf8_lossy(&query_out.stdout);
+    assert!(q_stdout.contains("UInt64(5)"), "stdout: {q_stdout}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

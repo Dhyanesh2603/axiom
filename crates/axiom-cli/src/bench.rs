@@ -9,6 +9,7 @@ use axiom_core::{
     SlotKeySpec,
 };
 use axiom_engine::{AxiomEngine, EngineConfig};
+use axiom_query::{IncrementalView, QueryEngine};
 use axiom_storage::{MemVfs, OsVfs, Vfs, segment_filename};
 
 pub fn run_bench(count: usize, use_os_vfs: bool) -> Result<(), String> {
@@ -281,7 +282,111 @@ fn run_bench_with_vfs<V: Vfs>(vfs: V, mode_name: &str, count: usize) -> Result<(
     let mt_elapsed = mt_start.elapsed();
     let mt_stats = mt_db.group_commit_stats();
 
-    println!("=== Axiom v3 Benchmarks ({mode_name}, count={count}) ===");
+    // 12–14. v4 Query benchmarks (WCOJ triangle, vectorized aggregate, incremental view refresh).
+    let mut q_engine = AxiomEngine::open(
+        MemVfs::new(),
+        EngineConfig::new(Identity::from_label("db:axiom-v4-query-bench")),
+    )
+    .map_err(|e| e.to_string())?;
+    let q_main = q_engine.main_frame();
+    let k_qedge = KindId::from_label("q:edge");
+    let k_qscore = KindId::from_label("q:score");
+    q_engine.register_slot_key(k_qedge, SlotKeySpec::roles([r_parent, r_child]));
+    let mut edge_batch = Vec::with_capacity(200);
+    for i in 0..200i64 {
+        let p = i % 50;
+        let step = 1 + (i / 50);
+        let c = (p + step) % 50;
+        let ts = q_engine.clock().tick(1_000 + i as u64);
+        edge_batch.push(
+            Assertion::builder(
+                AssertionId::from_u128(300_000 + i as u128),
+                k_qedge,
+                AssertionOp::Assert,
+                ts,
+                actor,
+            )
+            .bind(r_parent, Atom::int64(p))
+            .bind(r_child, Atom::int64(c))
+            .build()
+            .map_err(|e| e.to_string())?,
+        );
+    }
+    q_engine
+        .append_batch(q_main, &edge_batch)
+        .map_err(|e| e.to_string())?;
+    let mut score_batch = Vec::with_capacity(300);
+    for i in 0..300i64 {
+        let ts = q_engine.clock().tick(2_000 + i as u64);
+        score_batch.push(
+            Assertion::builder(
+                AssertionId::from_u128(400_000 + i as u128),
+                k_qscore,
+                AssertionOp::Assert,
+                ts,
+                actor,
+            )
+            .bind(
+                r_subject,
+                Atom::reference(Identity::from_u128(400_000 + i as u128)),
+            )
+            .bind(r_value, Atom::int64(i % 100))
+            .build()
+            .map_err(|e| e.to_string())?,
+        );
+    }
+    q_engine
+        .append_batch(q_main, &score_batch)
+        .map_err(|e| e.to_string())?;
+
+    let tri_aql = r#"
+        FIND ?a, ?b, ?c IN "main"
+        WHERE
+          (kind: "q:edge", parent: ?a, child: ?b),
+          (kind: "q:edge", parent: ?b, child: ?c),
+          (kind: "q:edge", parent: ?c, child: ?a)
+    "#;
+    let wcoj_runs = 100usize;
+    let wcoj_start = Instant::now();
+    for _ in 0..wcoj_runs {
+        let _ = QueryEngine::execute(&q_engine, tri_aql).map_err(|e| e.to_string())?;
+    }
+    let wcoj_elapsed = wcoj_start.elapsed();
+
+    let agg_aql = r#"
+        FIND COUNT(?u), SUM(?s) IN "main"
+        WHERE (kind: "q:score", subject: ?u, value: ?s)
+        FILTER ?s >= 50
+    "#;
+    let agg_runs = 100usize;
+    let agg_start = Instant::now();
+    for _ in 0..agg_runs {
+        let _ = QueryEngine::execute(&q_engine, agg_aql).map_err(|e| e.to_string())?;
+    }
+    let agg_elapsed = agg_start.elapsed();
+
+    let mut inc_view = IncrementalView::create(&q_engine, tri_aql).map_err(|e| e.to_string())?;
+    let refresh_runs = 100usize;
+    let refresh_start = Instant::now();
+    for i in 0..refresh_runs {
+        let ts = q_engine.clock().tick(5_000 + i as u64);
+        let a = Assertion::builder(
+            AssertionId::from_u128(500_000 + i as u128),
+            k_qedge,
+            AssertionOp::Assert,
+            ts,
+            actor,
+        )
+        .bind(r_parent, Atom::int64(100 + i as i64))
+        .bind(r_child, Atom::int64(101 + i as i64))
+        .build()
+        .map_err(|e| e.to_string())?;
+        q_engine.append(q_main, a).map_err(|e| e.to_string())?;
+        let _ = inc_view.refresh(&q_engine).map_err(|e| e.to_string())?;
+    }
+    let refresh_elapsed = refresh_start.elapsed();
+
+    println!("=== Axiom v4 Benchmarks ({mode_name}, count={count}) ===");
     println!(
         "  append (single)    : {:>6} ops in {:>8.2} ms ({:>10.0} ops/s, {:>8.1} us/op)",
         single_count,
@@ -358,6 +463,27 @@ fn run_bench_with_vfs<V: Vfs>(vfs: V, mode_name: &str, count: usize) -> Result<(
         mt_stats.total_waves,
         mt_stats.total_fsyncs,
         mt_stats.max_wave_size
+    );
+    println!(
+        "  wcoj_triangle      : {:>6} runs in {:>8.2} ms ({:>10.0} q/s, {:>8.1} us/q)",
+        wcoj_runs,
+        wcoj_elapsed.as_secs_f64() * 1000.0,
+        wcoj_runs as f64 / wcoj_elapsed.as_secs_f64().max(1e-9),
+        wcoj_elapsed.as_secs_f64() * 1_000_000.0 / wcoj_runs as f64
+    );
+    println!(
+        "  vec_aggregate      : {:>6} runs in {:>8.2} ms ({:>10.0} q/s, {:>8.1} us/q)",
+        agg_runs,
+        agg_elapsed.as_secs_f64() * 1000.0,
+        agg_runs as f64 / agg_elapsed.as_secs_f64().max(1e-9),
+        agg_elapsed.as_secs_f64() * 1_000_000.0 / agg_runs as f64
+    );
+    println!(
+        "  diff_view_refresh  : {:>6} deltas in {:>8.2} ms ({:>10.0} ref/s, {:>8.1} us/delta)",
+        refresh_runs,
+        refresh_elapsed.as_secs_f64() * 1000.0,
+        refresh_runs as f64 / refresh_elapsed.as_secs_f64().max(1e-9),
+        refresh_elapsed.as_secs_f64() * 1_000_000.0 / refresh_runs as f64
     );
     let strata = engine.dual_strata_stats();
     println!(
