@@ -76,6 +76,10 @@ impl SlotSchemaRegistry {
             crate::meta::meta_kind_frame_policy(),
             SlotKeySpec::roles([crate::meta::meta_role_frame_id()]),
         );
+        specs.insert(
+            crate::sequence::kind_seq_elem(),
+            SlotKeySpec::UniquePerAssertion,
+        );
         Self {
             subject_role,
             specs,

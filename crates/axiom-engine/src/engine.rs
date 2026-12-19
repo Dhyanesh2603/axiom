@@ -9,8 +9,9 @@ use axiom_core::{
     Assertion, AssertionId, AssertionOp, Atom, AxiomError, CausalFrontier, CherryPickReport,
     DocumentProjection, Frame, FrameDiff, FrameId, FrameStack, HlcClock, HlcTimestamp, Identity,
     KindId, LatticeOp, Literal, MergePreview, MergeReport, MetaRecord, PlannedResolution, PolicyId,
-    PolicyTable, RebaseReport, ResolutionPolicy, RoleId, SlotConflict, SlotKey, SlotKeySpec,
-    SlotSchemaRegistry, TimelineEntry, ValidInterval, VisibilityScope, is_meta_kind,
+    PolicyTable, RebaseReport, ResolutionPolicy, RoleId, SequenceElem, SlotConflict, SlotKey,
+    SlotKeySpec, SlotSchemaRegistry, TimelineEntry, ValidInterval, VisibilityScope, is_meta_kind,
+    kind_seq_elem, materialize_rga, role_seq_after, role_seq_id, role_seq_value,
 };
 use axiom_index::{CausalBitmap, DistanceMetric, MultiAxisIndex};
 use axiom_storage::{
@@ -2472,6 +2473,156 @@ impl<V: Vfs> AxiomEngine<V> {
         }
     }
 
+    /// Inserts `value` into the causal RGA sequence `seq_id` immediately after `after`
+    /// (`None` inserts at the head). Concurrent inserts after the same predecessor
+    /// converge deterministically in descending `(t_assert, aid)` order.
+    pub fn seq_insert_after(
+        &mut self,
+        frame: FrameId,
+        seq_id: Identity,
+        after: Option<AssertionId>,
+        value: Atom,
+        actor: Identity,
+    ) -> Result<AssertionId, EngineError> {
+        let mut ts = self.clock.tick(self.clock.current().physical_ms);
+        if let Some(after_id) = after
+            && let Some(parent) = self.assertions.get(&after_id)
+            && ts <= parent.t_assert
+        {
+            ts = self.clock.tick(parent.t_assert.physical_ms);
+            if ts <= parent.t_assert {
+                ts = HlcTimestamp::new(
+                    parent.t_assert.physical_ms,
+                    parent.t_assert.logical.saturating_add(1),
+                    self.clock.current().node_id,
+                );
+            }
+        }
+        let aid = derive_seq_assertion_id(b"axiom:seq:ins:v6", frame, seq_id, ts, actor, after);
+        let after_atom = match after {
+            Some(id) => Atom::reference(id.as_identity()),
+            None => Atom::Lit(Literal::Null),
+        };
+        let mut builder = Assertion::builder(aid, kind_seq_elem(), AssertionOp::Assert, ts, actor)
+            .bind(role_seq_id(), Atom::reference(seq_id))
+            .bind(role_seq_after(), after_atom)
+            .bind(role_seq_value(), value);
+        if let Some(after_id) = after {
+            builder = builder.cause(after_id);
+        }
+        let assertion = builder.build()?;
+        self.append(frame, assertion)?;
+        Ok(aid)
+    }
+
+    /// Inserts `value` at the head of sequence `seq_id`.
+    pub fn seq_push_front(
+        &mut self,
+        frame: FrameId,
+        seq_id: Identity,
+        value: Atom,
+        actor: Identity,
+    ) -> Result<AssertionId, EngineError> {
+        self.seq_insert_after(frame, seq_id, None, value, actor)
+    }
+
+    /// Appends `value` after the current tail element of sequence `seq_id`.
+    pub fn seq_push_back(
+        &mut self,
+        frame: FrameId,
+        seq_id: Identity,
+        value: Atom,
+        actor: Identity,
+    ) -> Result<AssertionId, EngineError> {
+        let tail = self
+            .project_sequence(frame, seq_id)?
+            .pop()
+            .map(|e| e.elem_id);
+        self.seq_insert_after(frame, seq_id, tail, value, actor)
+    }
+
+    /// Tombstones `elem_id` via an `AssertionOp::Retract` assertion superseding it,
+    /// preserving any descendants anchored after `elem_id`.
+    pub fn seq_delete(
+        &mut self,
+        frame: FrameId,
+        elem_id: AssertionId,
+        actor: Identity,
+    ) -> Result<AssertionId, EngineError> {
+        let elem = self
+            .assertions
+            .get(&elem_id)
+            .ok_or(AxiomError::AssertionNotFound(elem_id))?;
+        let seq_atom = elem
+            .bindings
+            .get(&role_seq_id())
+            .cloned()
+            .unwrap_or(Atom::Lit(Literal::Null));
+        let seq_id = seq_atom.as_ref_id().unwrap_or_default();
+        let parent_ts = elem.t_assert;
+        let mut ts = self.clock.tick(self.clock.current().physical_ms);
+        if ts <= parent_ts {
+            ts = HlcTimestamp::new(
+                parent_ts.physical_ms,
+                parent_ts.logical.saturating_add(1),
+                self.clock.current().node_id,
+            );
+        }
+        let aid =
+            derive_seq_assertion_id(b"axiom:seq:del:v6", frame, seq_id, ts, actor, Some(elem_id));
+        let retract = Assertion::builder(aid, kind_seq_elem(), AssertionOp::Retract, ts, actor)
+            .bind(role_seq_id(), seq_atom)
+            .supersede(elem_id)
+            .build()?;
+        self.append(frame, retract)?;
+        Ok(aid)
+    }
+
+    /// Deterministically projects the active elements of causal RGA sequence `seq_id`
+    /// inside `frame` (preserving tombstones internally so descendants stay anchored).
+    pub fn project_sequence(
+        &self,
+        frame: FrameId,
+        seq_id: Identity,
+    ) -> Result<Vec<SequenceElem>, EngineError> {
+        let valid_at = self
+            .frames
+            .get(&frame)
+            .ok_or(AxiomError::FrameNotFound(frame))?
+            .valid_at;
+        let cache = &self.frame_caches[&frame];
+        let k_elem = kind_seq_elem();
+        let seq_atom = Atom::reference(seq_id);
+        let mut all_elems = Vec::new();
+        let mut active_ids = HashSet::new();
+
+        if let Some(candidates) = self
+            .index
+            .incidence
+            .lookup_role_atom(role_seq_id(), &seq_atom)
+        {
+            for &aid in candidates {
+                let Some(seq) = self.index.causal.seq_of(aid) else {
+                    continue;
+                };
+                if !cache.closure.contains(seq) {
+                    continue;
+                }
+                let a = &self.assertions[&aid];
+                if a.kind != k_elem || a.op != AssertionOp::Assert {
+                    continue;
+                }
+                all_elems.push(a);
+                if !cache.superseded.contains(seq) && valid_at.is_none_or(|t| a.t_valid.contains(t))
+                {
+                    active_ids.insert(aid);
+                }
+            }
+        }
+
+        Ok(materialize_rga(&all_elems, &active_ids))
+    }
+
     /// **Frame-Aware Metric/Vector ANN Projection:** Returns up to `k` nearest-neighbor
     /// `VecF32` embeddings visible inside `frame_id` (respecting branch isolation,
     /// supersessions, and bitemporal `valid_at` cuts).
@@ -3185,6 +3336,37 @@ fn intervals_conflict(a: ValidInterval, b: ValidInterval, valid_at: Option<i64>)
         Some(t) => a.contains(t) && b.contains(t),
         None => a.overlaps(b),
     }
+}
+
+fn derive_seq_assertion_id(
+    tag: &[u8],
+    frame: FrameId,
+    seq_id: Identity,
+    ts: HlcTimestamp,
+    actor: Identity,
+    anchor: Option<AssertionId>,
+) -> AssertionId {
+    const FNV_OFFSET_BASIS_128: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const FNV_PRIME_128: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = FNV_OFFSET_BASIS_128;
+    let feed = |h: &mut u128, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= b as u128;
+            *h = h.wrapping_mul(FNV_PRIME_128);
+        }
+    };
+    feed(&mut hash, tag);
+    feed(&mut hash, &frame.to_le_bytes());
+    feed(&mut hash, &seq_id.to_le_bytes());
+    feed(&mut hash, &ts.to_le_bytes());
+    feed(&mut hash, &actor.to_le_bytes());
+    if let Some(a) = anchor {
+        feed(&mut hash, &[1]);
+        feed(&mut hash, &a.to_le_bytes());
+    } else {
+        feed(&mut hash, &[0]);
+    }
+    AssertionId::from_u128(hash)
 }
 
 fn collect_live_blob_hashes<'a, I: Iterator<Item = &'a Assertion>>(

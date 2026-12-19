@@ -17,6 +17,7 @@ pub mod fabric;
 pub mod frame;
 pub mod id;
 pub mod meta;
+pub mod sequence;
 pub mod slot;
 pub mod time;
 
@@ -34,6 +35,10 @@ pub use meta::{
     encode_slot_key_spec, is_meta_kind, meta_actor_system, meta_kind_frame_policy,
     meta_kind_policy_def, meta_kind_policy_override, meta_kind_slot_schema, meta_role_frame_id,
     meta_role_policy_id, meta_role_resolution, meta_role_slot_spec, meta_role_target_kind,
+};
+pub use sequence::{
+    SEQ_KIND_ELEM_LABEL, SEQ_ROLE_AFTER_LABEL, SEQ_ROLE_ID_LABEL, SEQ_ROLE_VALUE_LABEL,
+    SequenceElem, kind_seq_elem, materialize_rga, role_seq_after, role_seq_id, role_seq_value,
 };
 pub use slot::{SlotKey, SlotKeySpec, SlotSchemaRegistry};
 pub use time::{HlcClock, HlcTimestamp, ValidInterval};
