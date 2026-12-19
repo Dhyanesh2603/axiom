@@ -136,6 +136,10 @@ impl<V: Vfs> AxiomEngine<V> {
 
         let mut slots = SlotSchemaRegistry::default();
         let mut policies = PolicyTable::default();
+        policies.define(
+            default_policy,
+            config.workload_profile.default_resolution_policy(),
+        );
         let mut index = MultiAxisIndex::new();
 
         // 1. Load immutable sealed segments.

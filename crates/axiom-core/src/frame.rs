@@ -62,6 +62,39 @@ pub enum ResolutionPolicy {
     Lattice(LatticeOp),
 }
 
+/// First-class workload center of gravity defining Axiom's default conflict-resolution
+/// policy and buffer pool tuning without sacrificing per-`KindId` overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WorkloadProfile {
+    /// Balanced general-purpose fabric: fail-closed `Strict` default with explicit per-Kind overrides.
+    #[default]
+    HybridDefault,
+    /// Multi-author documents, graphs & CRDT sequences: keep concurrent facts (`Coexist`).
+    Collaborative,
+    /// Financial/audit ledgers & invariants: reject all concurrent slot conflicts (`Strict`).
+    StrictLedger,
+    /// High-fanout bitemporal analytics & differential views: LWW default + larger buffer pool.
+    TemporalAnalytics,
+}
+
+impl WorkloadProfile {
+    pub const fn default_resolution_policy(self) -> ResolutionPolicy {
+        match self {
+            Self::HybridDefault | Self::StrictLedger => ResolutionPolicy::Strict,
+            Self::Collaborative => ResolutionPolicy::Coexist,
+            Self::TemporalAnalytics => ResolutionPolicy::LastWriteWins,
+        }
+    }
+
+    pub const fn recommended_cache_bytes(self) -> usize {
+        match self {
+            Self::TemporalAnalytics => 64 * 1024 * 1024,
+            Self::StrictLedger => 16 * 1024 * 1024,
+            Self::HybridDefault | Self::Collaborative => 32 * 1024 * 1024,
+        }
+    }
+}
+
 /// Per-policy default and per-`KindId` conflict-resolution overrides.
 #[derive(Debug, Clone)]
 pub struct PolicyTable {

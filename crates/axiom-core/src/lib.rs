@@ -28,6 +28,7 @@ pub use fabric::{DocumentProjection, FrameDiff, MemoryFabric, MergeReport, Timel
 pub use frame::{
     CausalFrontier, CherryPickReport, Frame, FrameStack, LatticeOp, MergePreview,
     PlannedResolution, PolicyTable, RebaseReport, ResolutionPolicy, VisibilityScope,
+    WorkloadProfile,
 };
 pub use id::{AssertionId, FrameId, Identity, KindId, PolicyId, RoleId};
 pub use meta::{
