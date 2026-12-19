@@ -1,6 +1,8 @@
 //! Columnar vectorized execution operators (`BATCH_SIZE = 1024`) with late-materialization
 //! selection vectors.
 
+use std::collections::BTreeMap;
+
 use axiom_core::{Atom, Literal};
 
 use crate::ast::{AggFunc, OrderBySpec};
@@ -129,6 +131,24 @@ pub fn evaluate_aggregates(batches: &[ColumnBatch], aggs: &[(AggFunc, usize)]) -
                     results.push(Atom::int64(sum_i64));
                 }
             }
+            AggFunc::Avg => {
+                let mut sum_f64 = 0.0f64;
+                let mut count = 0u64;
+                for batch in batches {
+                    let col = &batch.columns[col_idx];
+                    for &row_idx in &batch.selection {
+                        if let Some(v) = atom_as_f64(&col[row_idx]) {
+                            sum_f64 += v;
+                            count += 1;
+                        }
+                    }
+                }
+                if count == 0 {
+                    results.push(Atom::Lit(Literal::Null));
+                } else {
+                    results.push(Atom::float64(sum_f64 / count as f64));
+                }
+            }
             AggFunc::Min => {
                 let mut best: Option<Atom> = None;
                 for batch in batches {
@@ -158,6 +178,125 @@ pub fn evaluate_aggregates(batches: &[ColumnBatch], aggs: &[(AggFunc, usize)]) -
         }
     }
     results
+}
+
+/// Output item inside a grouped aggregation projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupedProjItem {
+    /// Emits the group key at this index inside `group_indices`.
+    GroupKey(usize),
+    /// Computes an aggregate over the specified column index in `ColumnBatch`.
+    Agg(AggFunc, usize),
+}
+
+fn atom_as_f64(atom: &Atom) -> Option<f64> {
+    match atom {
+        Atom::Lit(Literal::Int64(v)) => Some(*v as f64),
+        Atom::Lit(Literal::UInt64(v)) => Some(*v as f64),
+        Atom::Lit(Literal::Float64(v)) => Some(v.get()),
+        _ => None,
+    }
+}
+
+/// Evaluates grouped aggregations deterministically (sorted by group key).
+pub fn evaluate_grouped_aggregates(
+    batches: &[ColumnBatch],
+    group_indices: &[usize],
+    items: &[GroupedProjItem],
+) -> Vec<Vec<Atom>> {
+    let mut groups: BTreeMap<Vec<Atom>, Vec<(usize, usize)>> = BTreeMap::new();
+    for (b_idx, batch) in batches.iter().enumerate() {
+        for &row_idx in &batch.selection {
+            let key: Vec<Atom> = group_indices
+                .iter()
+                .map(|&col_idx| batch.columns[col_idx][row_idx].clone())
+                .collect();
+            groups.entry(key).or_default().push((b_idx, row_idx));
+        }
+    }
+
+    let mut out = Vec::with_capacity(groups.len());
+    for (key, members) in groups {
+        let mut row = Vec::with_capacity(items.len());
+        for item in items {
+            match *item {
+                GroupedProjItem::GroupKey(k_idx) => row.push(key[k_idx].clone()),
+                GroupedProjItem::Agg(func, col_idx) => match func {
+                    AggFunc::Count => row.push(Atom::uint64(members.len() as u64)),
+                    AggFunc::Sum => {
+                        let mut sum_i64 = 0i64;
+                        let mut sum_u64 = 0u64;
+                        let mut sum_f64 = 0.0f64;
+                        let mut saw_u64 = false;
+                        let mut saw_f64 = false;
+                        for &(b_idx, row_idx) in &members {
+                            match &batches[b_idx].columns[col_idx][row_idx] {
+                                Atom::Lit(Literal::Int64(v)) => {
+                                    sum_i64 = sum_i64.saturating_add(*v);
+                                    sum_f64 += *v as f64;
+                                }
+                                Atom::Lit(Literal::UInt64(v)) => {
+                                    saw_u64 = true;
+                                    sum_u64 = sum_u64.saturating_add(*v);
+                                    sum_f64 += *v as f64;
+                                }
+                                Atom::Lit(Literal::Float64(v)) => {
+                                    saw_f64 = true;
+                                    sum_f64 += v.get();
+                                }
+                                _ => {}
+                            }
+                        }
+                        if saw_f64 {
+                            row.push(Atom::float64(sum_f64));
+                        } else if saw_u64 {
+                            row.push(Atom::uint64(sum_u64.saturating_add(sum_i64.max(0) as u64)));
+                        } else {
+                            row.push(Atom::int64(sum_i64));
+                        }
+                    }
+                    AggFunc::Avg => {
+                        let mut sum_f64 = 0.0f64;
+                        let mut count = 0u64;
+                        for &(b_idx, row_idx) in &members {
+                            if let Some(v) = atom_as_f64(&batches[b_idx].columns[col_idx][row_idx])
+                            {
+                                sum_f64 += v;
+                                count += 1;
+                            }
+                        }
+                        if count == 0 {
+                            row.push(Atom::Lit(Literal::Null));
+                        } else {
+                            row.push(Atom::float64(sum_f64 / count as f64));
+                        }
+                    }
+                    AggFunc::Min => {
+                        let mut best: Option<Atom> = None;
+                        for &(b_idx, row_idx) in &members {
+                            let val = &batches[b_idx].columns[col_idx][row_idx];
+                            if best.as_ref().is_none_or(|b| val < b) {
+                                best = Some(val.clone());
+                            }
+                        }
+                        row.push(best.unwrap_or(Atom::Lit(Literal::Null)));
+                    }
+                    AggFunc::Max => {
+                        let mut best: Option<Atom> = None;
+                        for &(b_idx, row_idx) in &members {
+                            let val = &batches[b_idx].columns[col_idx][row_idx];
+                            if best.as_ref().is_none_or(|b| val > b) {
+                                best = Some(val.clone());
+                            }
+                        }
+                        row.push(best.unwrap_or(Atom::Lit(Literal::Null)));
+                    }
+                },
+            }
+        }
+        out.push(row);
+    }
+    out
 }
 
 /// Applies optional `ORDER BY` and `LIMIT` to projected rows.

@@ -9,6 +9,7 @@ description = "Native AQL query engine, cost-based WCOJ hypergraph optimizer, ve
 
 [dependencies]
 axiom-core = { path = "../axiom-core" }
+axiom-codec = { path = "../axiom-codec" }
 axiom-index = { path = "../axiom-index" }
 axiom-storage = { path = "../axiom-storage" }
 axiom-engine = { path = "../axiom-engine" }

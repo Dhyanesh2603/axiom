@@ -2,7 +2,9 @@
 
 use std::fmt;
 
+use axiom_codec::CodecError;
 use axiom_engine::EngineError;
+use axiom_storage::StorageError;
 
 #[derive(Debug)]
 pub enum QueryError {
@@ -18,11 +20,25 @@ pub enum QueryError {
     },
     Validation(String),
     Engine(EngineError),
+    Codec(CodecError),
+    Storage(StorageError),
 }
 
 impl From<EngineError> for QueryError {
     fn from(err: EngineError) -> Self {
         Self::Engine(err)
+    }
+}
+
+impl From<CodecError> for QueryError {
+    fn from(err: CodecError) -> Self {
+        Self::Codec(err)
+    }
+}
+
+impl From<StorageError> for QueryError {
+    fn from(err: StorageError) -> Self {
+        Self::Storage(err)
     }
 }
 
@@ -33,6 +49,8 @@ impl fmt::Display for QueryError {
             Self::Parse { line, col, msg } => write!(f, "parse error at {line}:{col}: {msg}"),
             Self::Validation(msg) => write!(f, "validation error: {msg}"),
             Self::Engine(err) => write!(f, "engine error: {err}"),
+            Self::Codec(err) => write!(f, "codec error: {err}"),
+            Self::Storage(err) => write!(f, "storage error: {err}"),
         }
     }
 }

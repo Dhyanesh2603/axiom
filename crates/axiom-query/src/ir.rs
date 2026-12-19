@@ -42,6 +42,10 @@ pub enum IrFrameExpr {
 pub enum IrProjection {
     Vars(Vec<String>),
     Aggregates(Vec<(AggFunc, String)>),
+    Grouped {
+        group_vars: Vec<String>,
+        items: Vec<ProjectionItem>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,16 +203,37 @@ pub fn lower_to_ir(stmt: &QueryStmt) -> Result<LogicalPlan, QueryError> {
                     }
                 }
             }
-            if !bare_vars.is_empty() && !aggs.is_empty() {
-                return Err(QueryError::Validation(
-                    "cannot mix bare variables and aggregate functions in the same FIND clause"
-                        .to_owned(),
-                ));
+            for gv in &q.group_by {
+                if !bound_vars.contains(gv) {
+                    return Err(QueryError::Validation(format!(
+                        "GROUP BY variable '?{gv}' is not bound in WHERE"
+                    )));
+                }
             }
-            let projection = if aggs.is_empty() {
-                IrProjection::Vars(bare_vars)
+            let projection = if !q.group_by.is_empty() {
+                for v in &bare_vars {
+                    if !q.group_by.contains(v) {
+                        return Err(QueryError::Validation(format!(
+                            "projected variable '?{v}' must appear in GROUP BY or be aggregated"
+                        )));
+                    }
+                }
+                IrProjection::Grouped {
+                    group_vars: q.group_by.clone(),
+                    items: q.projections.clone(),
+                }
             } else {
-                IrProjection::Aggregates(aggs)
+                if !bare_vars.is_empty() && !aggs.is_empty() {
+                    return Err(QueryError::Validation(
+                        "cannot mix bare variables and aggregate functions in the same FIND clause"
+                            .to_owned(),
+                    ));
+                }
+                if aggs.is_empty() {
+                    IrProjection::Vars(bare_vars)
+                } else {
+                    IrProjection::Aggregates(aggs)
+                }
             };
 
             let mut filters = Vec::with_capacity(q.filters.len());

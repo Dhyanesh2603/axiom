@@ -30,6 +30,7 @@ pub struct FindQuery {
     pub frame: FrameExpr,
     pub patterns: Vec<PatternAtom>,
     pub filters: Vec<FilterExpr>,
+    pub group_by: Vec<String>,
     pub order_by: Option<OrderBySpec>,
     pub limit: Option<usize>,
 }
@@ -45,6 +46,7 @@ pub enum FrameExpr {
 pub enum AggFunc {
     Count,
     Sum,
+    Avg,
     Min,
     Max,
 }

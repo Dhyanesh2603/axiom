@@ -4,11 +4,14 @@ use axiom_core::{Assertion, Atom, FrameDiff, TimelineEntry};
 use axiom_engine::AxiomEngine;
 use axiom_storage::Vfs;
 
+use crate::ast::ProjectionItem;
 use crate::error::QueryError;
 use crate::ir::{IrProjection, LogicalPlan, lower_to_ir};
 use crate::parser::parse_aql;
 use crate::planner::plan_query;
-use crate::vectorized::{ColumnBatch, evaluate_aggregates, sort_and_limit};
+use crate::vectorized::{
+    ColumnBatch, GroupedProjItem, evaluate_aggregates, evaluate_grouped_aggregates, sort_and_limit,
+};
 use crate::wcoj::execute_wcoj;
 
 /// Result returned by [`QueryEngine::execute`].
@@ -141,6 +144,44 @@ impl QueryEngine {
                             columns,
                             rows: vec![agg_row],
                         })
+                    }
+                    IrProjection::Grouped { group_vars, items } => {
+                        let group_indices: Vec<usize> = group_vars
+                            .iter()
+                            .map(|name| {
+                                plan.var_order
+                                    .iter()
+                                    .position(|v| v == name)
+                                    .expect("validated group var present")
+                            })
+                            .collect();
+                        let mut columns = Vec::with_capacity(items.len());
+                        let mut proj_items = Vec::with_capacity(items.len());
+                        for item in items {
+                            match item {
+                                ProjectionItem::Var(v) => {
+                                    columns.push(v.clone());
+                                    let k_idx = group_vars
+                                        .iter()
+                                        .position(|g| g == v)
+                                        .expect("validated group key var");
+                                    proj_items.push(GroupedProjItem::GroupKey(k_idx));
+                                }
+                                ProjectionItem::Agg { func, var } => {
+                                    columns.push(format!("{func:?}({var})"));
+                                    let c_idx = plan
+                                        .var_order
+                                        .iter()
+                                        .position(|v| v == var)
+                                        .expect("validated aggregate var present");
+                                    proj_items.push(GroupedProjItem::Agg(*func, c_idx));
+                                }
+                            }
+                        }
+                        let mut rows =
+                            evaluate_grouped_aggregates(&batches, &group_indices, &proj_items);
+                        sort_and_limit(&mut rows, &columns, q.order_by.as_ref(), q.limit);
+                        Ok(QueryResult::Rows { columns, rows })
                     }
                 }
             }

@@ -105,6 +105,7 @@ impl Parser {
             // Allow common keywords when used explicitly as role names.
             TokenKind::Count => Ok("count".to_owned()),
             TokenKind::Sum => Ok("sum".to_owned()),
+            TokenKind::Avg => Ok("avg".to_owned()),
             TokenKind::Min => Ok("min".to_owned()),
             TokenKind::Max => Ok("max".to_owned()),
             TokenKind::At => Ok("at".to_owned()),
@@ -239,6 +240,20 @@ impl Parser {
             }
         }
 
+        let mut group_by = Vec::new();
+        if matches!(self.peek_kind(), TokenKind::Group) {
+            self.bump();
+            self.expect(&TokenKind::By)?;
+            loop {
+                group_by.push(self.expect_var("GROUP BY")?);
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+        }
+
         let order_by = if matches!(self.peek_kind(), TokenKind::Order) {
             self.bump();
             self.expect(&TokenKind::By)?;
@@ -281,6 +296,7 @@ impl Parser {
             frame,
             patterns,
             filters,
+            group_by,
             order_by,
             limit,
         })
@@ -290,6 +306,7 @@ impl Parser {
         let agg = match self.peek_kind() {
             TokenKind::Count => Some(AggFunc::Count),
             TokenKind::Sum => Some(AggFunc::Sum),
+            TokenKind::Avg => Some(AggFunc::Avg),
             TokenKind::Min => Some(AggFunc::Min),
             TokenKind::Max => Some(AggFunc::Max),
             _ => None,

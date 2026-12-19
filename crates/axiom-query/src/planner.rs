@@ -62,6 +62,14 @@ impl PhysicalPlan {
                 let list: Vec<String> = aggs.iter().map(|(f, v)| format!("{f:?}(?{v})")).collect();
                 lines.push(format!("VectorizedAggregate({})", list.join(", ")));
             }
+            IrProjection::Grouped { group_vars, items } => {
+                let g: Vec<String> = group_vars.iter().map(|v| format!("?{v}")).collect();
+                lines.push(format!(
+                    "GroupedAggregate(by=[{}], {} items)",
+                    g.join(", "),
+                    items.len()
+                ));
+            }
         }
         if !self.post_filters.is_empty() {
             lines.push(format!(

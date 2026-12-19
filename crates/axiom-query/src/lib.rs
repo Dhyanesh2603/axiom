@@ -21,7 +21,9 @@ pub use ast::{
     AggFunc, CompareOp, FilterExpr, FilterRhs, FindQuery, FrameExpr, OrderBySpec, PatternAtom,
     PatternTerm, ProjectionItem, QueryStmt,
 };
-pub use differential::{IncrementalView, ViewDelta};
+pub use differential::{
+    IncrementalView, VIEW_CHECKPOINT_MAGIC, VIEW_CHECKPOINT_VERSION, ViewDelta,
+};
 pub use error::QueryError;
 pub use executor::{QueryEngine, QueryResult};
 pub use ir::{
@@ -31,7 +33,10 @@ pub use ir::{
 pub use parser::parse_aql;
 pub use planner::{PhysicalOp, PhysicalPlan, plan_query};
 pub use stats::{PatternStats, QueryStats, estimate_query_stats};
-pub use vectorized::{BATCH_SIZE, ColumnBatch, evaluate_aggregates, sort_and_limit};
+pub use vectorized::{
+    BATCH_SIZE, ColumnBatch, GroupedProjItem, evaluate_aggregates, evaluate_grouped_aggregates,
+    sort_and_limit,
+};
 pub use wcoj::{
     PatternTrie, PatternTuples, eval_compare, execute_wcoj, leapfrog_intersect,
     wcoj_with_cached_tries, wcoj_with_cached_tuples, wcoj_with_fixed_pattern,

@@ -4,10 +4,17 @@
 
 use std::collections::BTreeMap;
 
+use axiom_codec::{
+    ByteReader, ByteWriter, SymbolTable, crc32c, decode_assertion_block, decode_atom,
+    decode_symbol_table_block, encode_assertion_block, encode_atom, encode_symbol_table_block,
+};
 use axiom_core::{Assertion, AssertionId, AssertionOp, Atom, FrameId};
 use axiom_engine::AxiomEngine;
-use axiom_index::CausalBitmap;
+use axiom_index::{CausalBitmap, SeqId};
 use axiom_storage::Vfs;
+
+pub const VIEW_CHECKPOINT_MAGIC: [u8; 4] = *b"AXVW";
+pub const VIEW_CHECKPOINT_VERSION: u16 = 1;
 
 use crate::error::QueryError;
 use crate::ir::{
@@ -32,6 +39,7 @@ pub struct ViewDelta {
 /// Continuous Z-set materialized view anchored to a single `FrameId`.
 #[derive(Debug, Clone)]
 pub struct IncrementalView {
+    aql: String,
     frame_id: FrameId,
     query: IrHypergraphQuery,
     var_order: Vec<String>,
@@ -121,6 +129,7 @@ impl IncrementalView {
         }
 
         Ok(Self {
+            aql: aql.to_owned(),
             frame_id,
             columns: proj_vars.clone(),
             query,
@@ -329,6 +338,244 @@ impl IncrementalView {
             deleted_rows,
             delta_assertions_processed,
         })
+    }
+
+    /// Encodes this materialized view into a CRC32C-verified binary `.axview` (`AXVW` v1)
+    /// checkpoint containing the query, `var_order`, bitmaps, active assertions, and Z-set rows.
+    pub fn encode_checkpoint(&self) -> Result<Vec<u8>, QueryError> {
+        let mut body = ByteWriter::new();
+        body.write_bytes(&VIEW_CHECKPOINT_MAGIC);
+        body.write_u16_le(VIEW_CHECKPOINT_VERSION);
+        body.write_identity(self.frame_id.as_identity());
+
+        let aql_bytes = self.aql.as_bytes();
+        let aql_len = u32::try_from(aql_bytes.len())
+            .map_err(|_| QueryError::Validation("AQL exceeds u32 length".to_owned()))?;
+        body.write_u32_le(aql_len);
+        body.write_bytes(aql_bytes);
+
+        let vo_len = u32::try_from(self.var_order.len())
+            .map_err(|_| QueryError::Validation("var_order exceeds u32 length".to_owned()))?;
+        body.write_u32_le(vo_len);
+        for v in &self.var_order {
+            let vb = v.as_bytes();
+            body.write_u32_le(vb.len() as u32);
+            body.write_bytes(vb);
+        }
+
+        let closure_ids: Vec<u32> = self.last_closure.iter().map(|s| s.0).collect();
+        body.write_u32_le(closure_ids.len() as u32);
+        for id in closure_ids {
+            body.write_u32_le(id);
+        }
+
+        let sup_ids: Vec<u32> = self.last_superseded.iter().map(|s| s.0).collect();
+        body.write_u32_le(sup_ids.len() as u32);
+        for id in sup_ids {
+            body.write_u32_le(id);
+        }
+
+        body.write_u32_le(self.active_by_pattern.len() as u32);
+        for map in &self.active_by_pattern {
+            let assertions: Vec<Assertion> = map.values().cloned().collect();
+            let mut syms = SymbolTable::new();
+            let ab = encode_assertion_block(&assertions, &mut syms)?;
+            let sb = encode_symbol_table_block(&syms)?;
+            body.write_u32_le(sb.len() as u32);
+            body.write_bytes(&sb);
+            body.write_u32_le(ab.len() as u32);
+            body.write_bytes(&ab);
+        }
+
+        body.write_u32_le(self.rows.len() as u32);
+        for (row, &mult) in &self.rows {
+            body.write_u32_le(row.len() as u32);
+            for atom in row {
+                encode_atom(atom, &mut body)?;
+            }
+            body.write_i64_le(mult);
+        }
+
+        let payload = body.into_bytes();
+        let crc = crc32c(&payload);
+        let mut out = ByteWriter::with_capacity(payload.len() + 4);
+        out.write_bytes(&payload);
+        out.write_u32_le(crc);
+        Ok(out.into_bytes())
+    }
+
+    /// Decodes and CRC32C-verifies an `.axview` (`AXVW` v1) checkpoint, reconstructing
+    /// every `PatternTrie` directly from persisted assertions without scanning the fabric.
+    pub fn decode_checkpoint(bytes: &[u8]) -> Result<Self, QueryError> {
+        if bytes.len() < 4 + 2 + 16 + 4 {
+            return Err(QueryError::Validation(
+                "AXVW checkpoint too short".to_owned(),
+            ));
+        }
+        let body_len = bytes.len() - 4;
+        let payload = &bytes[..body_len];
+        let expected_crc = u32::from_le_bytes([
+            bytes[body_len],
+            bytes[body_len + 1],
+            bytes[body_len + 2],
+            bytes[body_len + 3],
+        ]);
+        let actual_crc = crc32c(payload);
+        if actual_crc != expected_crc {
+            return Err(QueryError::Validation(format!(
+                "AXVW checkpoint CRC32C mismatch: expected 0x{expected_crc:08x}, found 0x{actual_crc:08x}"
+            )));
+        }
+
+        let mut r = ByteReader::new(payload);
+        let magic = r.read_exact::<4>()?;
+        if magic != VIEW_CHECKPOINT_MAGIC {
+            return Err(QueryError::Validation(format!(
+                "invalid AXVW magic: {magic:?}"
+            )));
+        }
+        let version = r.read_u16_le()?;
+        if version != VIEW_CHECKPOINT_VERSION {
+            return Err(QueryError::Validation(format!(
+                "unsupported AXVW version: {version}"
+            )));
+        }
+        let frame_id = FrameId::from_identity(r.read_identity()?);
+
+        let aql_len = r.read_u32_le()? as usize;
+        let aql_bytes = r.read_slice(aql_len)?;
+        let aql = std::str::from_utf8(aql_bytes)
+            .map_err(|_| QueryError::Validation("invalid UTF-8 in AXVW AQL".to_owned()))?
+            .to_owned();
+
+        let vo_len = r.read_u32_le()? as usize;
+        let mut var_order = Vec::with_capacity(vo_len);
+        for _ in 0..vo_len {
+            let len = r.read_u32_le()? as usize;
+            let vb = r.read_slice(len)?;
+            let name = std::str::from_utf8(vb)
+                .map_err(|_| QueryError::Validation("invalid UTF-8 in AXVW var_order".to_owned()))?
+                .to_owned();
+            var_order.push(name);
+        }
+
+        let closure_len = r.read_u32_le()? as usize;
+        let mut last_closure = CausalBitmap::new();
+        for _ in 0..closure_len {
+            last_closure.insert(SeqId(r.read_u32_le()?));
+        }
+
+        let sup_len = r.read_u32_le()? as usize;
+        let mut last_superseded = CausalBitmap::new();
+        for _ in 0..sup_len {
+            last_superseded.insert(SeqId(r.read_u32_le()?));
+        }
+
+        let ast = parse_aql(&aql)?;
+        let ir = lower_to_ir(&ast)?;
+        let LogicalPlan::HypergraphQuery(query) = ir else {
+            return Err(QueryError::Validation(
+                "AXVW query is not a FIND hypergraph query".to_owned(),
+            ));
+        };
+        let IrProjection::Vars(ref proj_vars) = query.projection else {
+            return Err(QueryError::Validation(
+                "AXVW projection must be variable list".to_owned(),
+            ));
+        };
+        let columns = proj_vars.clone();
+        let proj_indices: Vec<usize> = columns
+            .iter()
+            .map(|name| {
+                var_order.iter().position(|v| v == name).ok_or_else(|| {
+                    QueryError::Validation(format!("projected var '{name}' missing in var_order"))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut pushed_filters = Vec::new();
+        let mut post_filters = Vec::new();
+        for f in &query.filters {
+            if matches!(f.rhs, IrFilterRhs::Const(_)) {
+                pushed_filters.push(f.clone());
+            } else {
+                post_filters.push(f.clone());
+            }
+        }
+
+        let pat_count = r.read_u32_le()? as usize;
+        if pat_count != query.patterns.len() {
+            return Err(QueryError::Validation(
+                "AXVW pattern count does not match AQL".to_owned(),
+            ));
+        }
+        let mut active_by_pattern = Vec::with_capacity(pat_count);
+        let mut cached_tries = Vec::with_capacity(pat_count);
+        for pat in &query.patterns {
+            let sb_len = r.read_u32_le()? as usize;
+            let sb = r.read_slice(sb_len)?;
+            let (syms, _) = decode_symbol_table_block(sb)?;
+            let ab_len = r.read_u32_le()? as usize;
+            let ab = r.read_slice(ab_len)?;
+            let (assertions, _) = decode_assertion_block(ab, &syms)?;
+            let mut map = BTreeMap::new();
+            for a in assertions {
+                map.insert(a.aid, a);
+            }
+            cached_tries.push(PatternTrie::from_assertions(
+                map.values(),
+                pat,
+                &var_order,
+                &pushed_filters,
+            ));
+            active_by_pattern.push(map);
+        }
+
+        let row_count = r.read_u32_le()? as usize;
+        let mut rows = BTreeMap::new();
+        for _ in 0..row_count {
+            let cols = r.read_u32_le()? as usize;
+            let mut row = Vec::with_capacity(cols);
+            for _ in 0..cols {
+                row.push(decode_atom(&mut r)?);
+            }
+            let mult = r.read_i64_le()?;
+            rows.insert(row, mult);
+        }
+        r.finish_exact()?;
+
+        Ok(Self {
+            aql,
+            frame_id,
+            query,
+            var_order,
+            pushed_filters,
+            post_filters,
+            proj_indices,
+            columns,
+            last_closure,
+            last_superseded,
+            active_by_pattern,
+            cached_tries,
+            rows,
+        })
+    }
+
+    /// Atomically persists this view's `.axview` checkpoint inside `vfs`.
+    pub fn save_checkpoint<V: Vfs>(&self, vfs: &V, filename: &str) -> Result<(), QueryError> {
+        let bytes = self.encode_checkpoint()?;
+        let tmp = format!("{filename}.tmp");
+        vfs.write_all(&tmp, &bytes)?;
+        vfs.sync_file(&tmp)?;
+        vfs.rename(&tmp, filename)?;
+        vfs.sync_dir()?;
+        Ok(())
+    }
+
+    /// Loads and CRC32C-verifies an `.axview` checkpoint from `vfs`.
+    pub fn load_checkpoint<V: Vfs>(vfs: &V, filename: &str) -> Result<Self, QueryError> {
+        let bytes = vfs.read_all(filename)?;
+        Self::decode_checkpoint(&bytes)
     }
 }
 
