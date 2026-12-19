@@ -1,0 +1,16 @@
+[package]
+name = "axiom-index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "v1 multi-axis indexes (Identity, Incidence, CausalDag, SlotKey) with deterministic segment + WAL rebuild for Axiom."
+
+[dependencies]
+axiom-core = { path = "../axiom-core" }
+axiom-codec = { path = "../axiom-codec" }
+axiom-storage = { path = "../axiom-storage" }
+
+[lints]
+workspace = true
