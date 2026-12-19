@@ -8,8 +8,8 @@ use axiom_core::{
 };
 
 use crate::atom::{
-    TAG_BOOL, TAG_BYTES, TAG_DECIMAL128, TAG_FLOAT64, TAG_INT64, TAG_NULL, TAG_REF, TAG_TIMESTAMP,
-    TAG_UINT64, TAG_UTF8, TAG_VEC_F32, atom_tag,
+    TAG_BLOB_REF, TAG_BOOL, TAG_BYTES, TAG_DECIMAL128, TAG_FLOAT64, TAG_INT64, TAG_NULL, TAG_REF,
+    TAG_TIMESTAMP, TAG_UINT64, TAG_UTF8, TAG_VEC_F32, atom_tag,
 };
 use crate::crc32c::crc32c;
 use crate::cursor::{ByteReader, ByteWriter};
@@ -540,6 +540,27 @@ pub fn encode_archetype_block(
                     }
                 }
             }
+            TAG_BLOB_REF => {
+                for a in assertions {
+                    match a.bindings.get(&role_id) {
+                        Some(Atom::Lit(Literal::BlobRef {
+                            sha256,
+                            byte_len,
+                            chunk_size,
+                        })) => {
+                            body.write_bytes(sha256);
+                            body.write_u64_le(*byte_len);
+                            body.write_u32_le(*chunk_size);
+                        }
+                        _ => {
+                            return Err(CodecError::InvalidTag {
+                                context: "archetype_blob_ref_col",
+                                tag,
+                            });
+                        }
+                    }
+                }
+            }
             other => {
                 return Err(CodecError::InvalidTag {
                     context: "archetype_atom_tag",
@@ -737,6 +758,16 @@ pub fn decode_archetype_block(
                         vec.push(canonical);
                     }
                     col.push(Atom::Lit(Literal::VecF32(vec)));
+                }
+                col
+            }
+            TAG_BLOB_REF => {
+                let mut col = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let sha256 = body.read_exact::<32>()?;
+                    let byte_len = body.read_u64_le()?;
+                    let chunk_size = body.read_u32_le()?;
+                    col.push(Atom::blob_ref(sha256, byte_len, chunk_size));
                 }
                 col
             }

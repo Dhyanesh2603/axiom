@@ -127,6 +127,11 @@ pub enum Literal {
     Utf8(String),
     Bytes(Vec<u8>),
     VecF32(Vec<CanonicalF32>),
+    BlobRef {
+        sha256: [u8; 32],
+        byte_len: u64,
+        chunk_size: u32,
+    },
 }
 
 /// Value bound to a `RoleId` inside an `Assertion`.
@@ -189,6 +194,15 @@ impl Atom {
         Self::Lit(Literal::VecF32(
             values.into_iter().map(CanonicalF32::new).collect(),
         ))
+    }
+
+    #[inline]
+    pub const fn blob_ref(sha256: [u8; 32], byte_len: u64, chunk_size: u32) -> Self {
+        Self::Lit(Literal::BlobRef {
+            sha256,
+            byte_len,
+            chunk_size,
+        })
     }
 
     #[inline]

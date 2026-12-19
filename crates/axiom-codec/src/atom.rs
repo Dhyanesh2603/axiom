@@ -16,8 +16,9 @@ pub const TAG_TIMESTAMP: u8 = 7;
 pub const TAG_UTF8: u8 = 8;
 pub const TAG_BYTES: u8 = 9;
 pub const TAG_VEC_F32: u8 = 10;
+pub const TAG_BLOB_REF: u8 = 11;
 
-/// Returns the canonical wire tag (`0..=10`) for `atom`.
+/// Returns the canonical wire tag (`0..=11`) for `atom`.
 #[inline]
 pub const fn atom_tag(atom: &Atom) -> u8 {
     match atom {
@@ -32,6 +33,7 @@ pub const fn atom_tag(atom: &Atom) -> u8 {
         Atom::Lit(Literal::Utf8(_)) => TAG_UTF8,
         Atom::Lit(Literal::Bytes(_)) => TAG_BYTES,
         Atom::Lit(Literal::VecF32(_)) => TAG_VEC_F32,
+        Atom::Lit(Literal::BlobRef { .. }) => TAG_BLOB_REF,
     }
 }
 
@@ -85,6 +87,16 @@ pub fn encode_atom(atom: &Atom, out: &mut ByteWriter) -> Result<(), CodecError> 
             for v in vec {
                 out.write_u32_le(v.to_bits());
             }
+        }
+        Atom::Lit(Literal::BlobRef {
+            sha256,
+            byte_len,
+            chunk_size,
+        }) => {
+            out.write_u8(TAG_BLOB_REF);
+            out.write_bytes(sha256);
+            out.write_u64_le(*byte_len);
+            out.write_u32_le(*chunk_size);
         }
     }
     Ok(())
@@ -150,6 +162,16 @@ pub fn decode_atom(reader: &mut ByteReader<'_>) -> Result<Atom, CodecError> {
                 out.push(canonical);
             }
             Ok(Atom::Lit(Literal::VecF32(out)))
+        }
+        TAG_BLOB_REF => {
+            let sha256 = reader.read_exact::<32>()?;
+            let byte_len = reader.read_u64_le()?;
+            let chunk_size = reader.read_u32_le()?;
+            Ok(Atom::Lit(Literal::BlobRef {
+                sha256,
+                byte_len,
+                chunk_size,
+            }))
         }
         other => Err(CodecError::InvalidTag {
             context: "atom",

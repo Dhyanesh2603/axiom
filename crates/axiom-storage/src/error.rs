@@ -14,6 +14,7 @@ pub enum StorageError {
     CorruptWal(String),
     NonMonotonicLsn { previous: u64, found: u64 },
     MissingSegment(u64),
+    CorruptBlob { sha256: String, reason: String },
     DbIdMismatch { expected: String, found: String },
     InjectedFault(String),
 }
@@ -54,6 +55,9 @@ impl fmt::Display for StorageError {
                 )
             }
             Self::MissingSegment(id) => write!(f, "missing segment {id}"),
+            Self::CorruptBlob { sha256, reason } => {
+                write!(f, "corrupt blob {sha256}: {reason}")
+            }
             Self::DbIdMismatch { expected, found } => {
                 write!(
                     f,

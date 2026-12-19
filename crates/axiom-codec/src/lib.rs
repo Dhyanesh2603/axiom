@@ -8,6 +8,7 @@ pub mod crc32c;
 pub mod cursor;
 pub mod error;
 pub mod format;
+pub mod sha256;
 pub mod symbol;
 pub mod varint;
 
@@ -18,7 +19,7 @@ pub use archetype::{
 pub use assertion::{
     decode_assertion, decode_assertion_block, encode_assertion, encode_assertion_block,
 };
-pub use atom::{decode_atom, encode_atom};
+pub use atom::{TAG_BLOB_REF, decode_atom, encode_atom};
 pub use crc32c::{crc32c, crc32c_append};
 pub use cursor::{ByteReader, ByteWriter};
 pub use error::CodecError;
@@ -28,5 +29,6 @@ pub use format::{
     SegmentFooter, SegmentHeader, WAL_FORMAT_VERSION, WAL_HEADER_LEN, WAL_HEADER_MAGIC, WalHeader,
     WalRecord, WalRecordKind, decode_block_directory, encode_block_directory,
 };
+pub use sha256::{hex_decode_32, hex_encode, sha256};
 pub use symbol::{SymbolId, SymbolTable, decode_symbol_table_block, encode_symbol_table_block};
 pub use varint::{decode_uvarint, encode_uvarint};

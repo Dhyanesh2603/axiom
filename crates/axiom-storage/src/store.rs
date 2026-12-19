@@ -6,6 +6,7 @@ use axiom_codec::{
 };
 use axiom_core::{Assertion, AssertionId, FrameId, Identity, PolicyId};
 
+use crate::blob::BlobStore;
 use crate::error::StorageError;
 use crate::manifest::{FrameDescriptor, Manifest, load_latest_manifest, write_manifest};
 use crate::segment::{
@@ -191,6 +192,11 @@ impl<V: Vfs> StorageManager<V> {
 
     pub fn vfs(&self) -> &V {
         &self.vfs
+    }
+
+    /// Returns a content-addressed `.axblob` store backed by this manager's `Vfs`.
+    pub fn blob_store(&self) -> BlobStore<V> {
+        BlobStore::new(self.vfs.clone())
     }
 
     /// Durably appends a self-contained `BatchCommit` WAL record (`frame_id | SymbolTableBlock | AssertionBlock`).

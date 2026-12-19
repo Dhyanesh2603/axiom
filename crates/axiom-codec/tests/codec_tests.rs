@@ -244,6 +244,9 @@ fn arb_atom() -> impl Strategy<Value = Atom> {
         ".{0,48}".prop_map(Atom::utf8),
         prop::collection::vec(any::<u8>(), 0..48).prop_map(Atom::bytes),
         prop::collection::vec(any::<f32>(), 0..16).prop_map(Atom::vec_f32),
+        ([any::<u8>(); 32], any::<u64>(), 1u32..1_048_576u32).prop_map(
+            |(sha256, byte_len, chunk_size)| Atom::blob_ref(sha256, byte_len, chunk_size)
+        ),
     ]
 }
 

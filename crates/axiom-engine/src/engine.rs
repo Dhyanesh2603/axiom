@@ -1,7 +1,7 @@
 //! Durable embedded `AxiomEngine<V: Vfs>` uniting storage, multi-axis indexing,
 //! Frame Algebra, projections, and Axiom 1–10 enforcement.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use axiom_cache::{BufferPool, PoolStats};
@@ -13,7 +13,10 @@ use axiom_core::{
     SlotSchemaRegistry, TimelineEntry, ValidInterval, VisibilityScope, is_meta_kind,
 };
 use axiom_index::{CausalBitmap, DistanceMetric, MultiAxisIndex};
-use axiom_storage::{FrameDescriptor, OsVfs, RecoveredWalOp, StorageManager, Vfs};
+use axiom_storage::{
+    DEFAULT_BLOB_CHUNK_SIZE, DEFAULT_INLINE_BLOB_THRESHOLD, FrameDescriptor, OsVfs, RecoveredWalOp,
+    StorageError, StorageManager, Vfs,
+};
 
 use crate::config::EngineConfig;
 use crate::error::EngineError;
@@ -460,6 +463,9 @@ impl<V: Vfs> AxiomEngine<V> {
         self.unsealed_assertions.clear();
         self.index = MultiAxisIndex::rebuild_from_assertions(self.assertions.values(), &self.slots);
         self.rebuild_all_frame_caches();
+
+        let live_blobs = collect_live_blob_hashes(self.assertions.values());
+        let _ = self.storage.blob_store().gc_sweep(&live_blobs)?;
 
         Ok(GcReport {
             reclaimed_assertions,
@@ -2419,6 +2425,53 @@ impl<V: Vfs> AxiomEngine<V> {
         })
     }
 
+    pub fn storage(&self) -> &StorageManager<V> {
+        &self.storage
+    }
+
+    /// Stores `data` as inline `Literal::Bytes` when `<= 4 KiB` or as an external
+    /// chunked `.axblob` object referenced by `Literal::BlobRef` otherwise.
+    pub fn put_blob(&self, data: &[u8]) -> Result<Atom, EngineError> {
+        if data.len() <= DEFAULT_INLINE_BLOB_THRESHOLD {
+            Ok(Atom::bytes(data.to_vec()))
+        } else {
+            self.put_blob_forced(data, DEFAULT_BLOB_CHUNK_SIZE)
+        }
+    }
+
+    /// Always stores `data` in the `.axblob` content-addressed store using `chunk_size`,
+    /// returning its `Literal::BlobRef` [`Atom`].
+    pub fn put_blob_forced(&self, data: &[u8], chunk_size: u32) -> Result<Atom, EngineError> {
+        let meta = self.storage.blob_store().put(data, chunk_size)?;
+        Ok(Atom::blob_ref(meta.sha256, meta.byte_len, meta.chunk_size))
+    }
+
+    /// Retrieves raw bytes for either an inline `Literal::Bytes` or an external `Literal::BlobRef`.
+    pub fn get_blob(&self, atom: &Atom) -> Result<Vec<u8>, EngineError> {
+        match atom {
+            Atom::Lit(Literal::Bytes(bytes)) => Ok(bytes.clone()),
+            Atom::Lit(Literal::BlobRef {
+                sha256, byte_len, ..
+            }) => {
+                let bytes = self.storage.blob_store().get(sha256)?;
+                if bytes.len() as u64 != *byte_len {
+                    return Err(EngineError::Storage(StorageError::CorruptBlob {
+                        sha256: axiom_codec::hex_encode(sha256),
+                        reason: format!(
+                            "BlobRef byte_len {byte_len} disagrees with stored length {}",
+                            bytes.len()
+                        ),
+                    }));
+                }
+                Ok(bytes)
+            }
+            _ => Err(EngineError::Storage(StorageError::CorruptBlob {
+                sha256: String::new(),
+                reason: "atom is not Literal::Bytes or Literal::BlobRef".to_owned(),
+            })),
+        }
+    }
+
     /// **Frame-Aware Metric/Vector ANN Projection:** Returns up to `k` nearest-neighbor
     /// `VecF32` embeddings visible inside `frame_id` (respecting branch isolation,
     /// supersessions, and bitemporal `valid_at` cuts).
@@ -3132,6 +3185,20 @@ fn intervals_conflict(a: ValidInterval, b: ValidInterval, valid_at: Option<i64>)
         Some(t) => a.contains(t) && b.contains(t),
         None => a.overlaps(b),
     }
+}
+
+fn collect_live_blob_hashes<'a, I: Iterator<Item = &'a Assertion>>(
+    assertions: I,
+) -> HashSet<[u8; 32]> {
+    let mut live = HashSet::new();
+    for a in assertions {
+        for atom in a.bindings.values() {
+            if let Atom::Lit(Literal::BlobRef { sha256, .. }) = atom {
+                live.insert(*sha256);
+            }
+        }
+    }
+    live
 }
 
 fn build_frame_cache(index: &MultiAxisIndex, frame: &Frame) -> FrameCache {
