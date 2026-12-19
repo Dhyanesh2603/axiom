@@ -5,6 +5,7 @@ pub mod config;
 pub mod engine;
 pub mod error;
 
+pub use axiom_storage::CompactionReport;
 pub use config::EngineConfig;
 pub use engine::{
     AxiomEngine, DualStrataStats, FrameTxSnapshot, GcReport, NearestMatch, TxCommitReceipt,

@@ -17,7 +17,8 @@ use crate::parser::parse_aql;
 use crate::planner::plan_query;
 use crate::vectorized::ColumnBatch;
 use crate::wcoj::{
-    PatternTuples, assertion_matches_constants, fetch_matching_assertions, wcoj_with_cached_tuples,
+    PatternTrie, PatternTuples, assertion_matches_constants, fetch_matching_assertions,
+    wcoj_with_cached_tries,
 };
 
 /// Net changes emitted by a single [`IncrementalView::refresh`] call.
@@ -41,7 +42,7 @@ pub struct IncrementalView {
     last_closure: CausalBitmap,
     last_superseded: CausalBitmap,
     active_by_pattern: Vec<BTreeMap<AssertionId, Assertion>>,
-    cached_tuples: Vec<PatternTuples>,
+    cached_tries: Vec<PatternTrie>,
     rows: BTreeMap<Vec<Atom>, i64>,
 }
 
@@ -89,14 +90,14 @@ impl IncrementalView {
         let last_superseded = superseded_ref.clone();
 
         let mut active_by_pattern = Vec::with_capacity(query.patterns.len());
-        let mut cached_tuples = Vec::with_capacity(query.patterns.len());
+        let mut cached_tries = Vec::with_capacity(query.patterns.len());
         for pat in &query.patterns {
             let mut map = BTreeMap::new();
             let fetched = fetch_matching_assertions(engine, &query.frame, pat)?;
             for a in &fetched {
                 map.insert(a.aid, (*a).clone());
             }
-            cached_tuples.push(PatternTuples::from_assertions(
+            cached_tries.push(PatternTrie::from_assertions(
                 fetched.into_iter(),
                 pat,
                 &var_order,
@@ -130,7 +131,7 @@ impl IncrementalView {
             last_closure,
             last_superseded,
             active_by_pattern,
-            cached_tuples,
+            cached_tries,
             rows,
         })
     }
@@ -213,7 +214,7 @@ impl IncrementalView {
         let p_count = self.query.patterns.len();
         let mut net_delta: BTreeMap<Vec<Atom>, i64> = BTreeMap::new();
 
-        // Exact telescoping sum updated incrementally against `self.cached_tuples`:
+        // Exact telescoping sum updated incrementally against `self.cached_tries`:
         //   new_0 × ... × new_{k-1} - old_0 × ... × old_{k-1}
         // = Σ_p (new_0 × ... × new_{p-1} × (ins_p - del_p) × old_{p+1} × ... × old_{k-1})
         for p_idx in 0..p_count {
@@ -225,10 +226,11 @@ impl IncrementalView {
                     let single =
                         PatternTuples::from_single(a, pat, &self.var_order, &self.pushed_filters);
                     if !single.counts.is_empty() {
-                        let raw = wcoj_with_cached_tuples(
-                            &self.cached_tuples,
+                        let single_trie = PatternTrie::from_tuples(&single);
+                        let raw = wcoj_with_cached_tries(
+                            &self.cached_tries,
                             p_idx,
-                            &single,
+                            &single_trie,
                             self.var_order.len(),
                         );
                         apply_delta_rows(
@@ -254,10 +256,11 @@ impl IncrementalView {
                     let single =
                         PatternTuples::from_single(a, pat, &self.var_order, &self.pushed_filters);
                     if !single.counts.is_empty() {
-                        let raw = wcoj_with_cached_tuples(
-                            &self.cached_tuples,
+                        let single_trie = PatternTrie::from_tuples(&single);
+                        let raw = wcoj_with_cached_tries(
+                            &self.cached_tries,
                             p_idx,
-                            &single,
+                            &single_trie,
                             self.var_order.len(),
                         );
                         apply_delta_rows(
@@ -274,12 +277,20 @@ impl IncrementalView {
                 }
             }
 
-            // Advance pattern p_idx from `old_p` to `new_p` incrementally in O(|delta|)!
+            // Advance pattern p_idx from `old_p` to `new_p` incrementally in O(|delta| * depth * log deg)!
             for dt in &del_tuples {
-                self.cached_tuples[p_idx].remove_tuples(dt);
+                for (tuple, &mult) in &dt.counts {
+                    for _ in 0..mult {
+                        self.cached_tries[p_idx].remove_tuple(tuple);
+                    }
+                }
             }
             for it in &ins_tuples {
-                self.cached_tuples[p_idx].insert_tuples(it);
+                for (tuple, &mult) in &it.counts {
+                    for _ in 0..mult {
+                        self.cached_tries[p_idx].insert_tuple(tuple);
+                    }
+                }
             }
             for a in del_raw {
                 self.active_by_pattern[p_idx].remove(&a.aid);

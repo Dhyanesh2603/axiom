@@ -33,6 +33,6 @@ pub use planner::{PhysicalOp, PhysicalPlan, plan_query};
 pub use stats::{PatternStats, QueryStats, estimate_query_stats};
 pub use vectorized::{BATCH_SIZE, ColumnBatch, evaluate_aggregates, sort_and_limit};
 pub use wcoj::{
-    PatternTuples, eval_compare, execute_wcoj, leapfrog_intersect, wcoj_with_cached_tuples,
-    wcoj_with_fixed_pattern,
+    PatternTrie, PatternTuples, eval_compare, execute_wcoj, leapfrog_intersect,
+    wcoj_with_cached_tries, wcoj_with_cached_tuples, wcoj_with_fixed_pattern,
 };

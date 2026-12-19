@@ -354,17 +354,26 @@ fn extract_pattern_tuples<'a>(
 }
 
 /// Trie node holding sorted distinct child keys at one variable level.
+#[derive(Debug, Clone)]
 struct TrieLevel {
     sorted_keys: Vec<Atom>,
     children: Vec<TrieNode>,
 }
 
+#[derive(Debug, Clone)]
 enum TrieNode {
     Branch(TrieLevel),
     Leaf(usize),
 }
 
 impl TrieLevel {
+    fn empty() -> Self {
+        Self {
+            sorted_keys: Vec::new(),
+            children: Vec::new(),
+        }
+    }
+
     fn from_counts(counts: &BTreeMap<Vec<Atom>, usize>, depth: usize) -> Self {
         let mut grouped: BTreeMap<Atom, Vec<(&[Atom], usize)>> = BTreeMap::new();
         for (tuple, &mult) in counts {
@@ -393,11 +402,158 @@ impl TrieLevel {
             children,
         }
     }
+
+    fn insert(&mut self, tuple: &[Atom], depth: usize) {
+        let key = &tuple[depth];
+        let is_leaf = depth + 1 == tuple.len();
+        match self.sorted_keys.binary_search(key) {
+            Ok(idx) => match &mut self.children[idx] {
+                TrieNode::Leaf(mult) => *mult += 1,
+                TrieNode::Branch(next) => next.insert(tuple, depth + 1),
+            },
+            Err(idx) => {
+                self.sorted_keys.insert(idx, key.clone());
+                if is_leaf {
+                    self.children.insert(idx, TrieNode::Leaf(1));
+                } else {
+                    let mut next = TrieLevel::empty();
+                    next.insert(tuple, depth + 1);
+                    self.children.insert(idx, TrieNode::Branch(next));
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, tuple: &[Atom], depth: usize) -> bool {
+        let key = &tuple[depth];
+        let Ok(idx) = self.sorted_keys.binary_search(key) else {
+            return false;
+        };
+        let (removed, prune) = match &mut self.children[idx] {
+            TrieNode::Leaf(mult) => {
+                if *mult <= 1 {
+                    (true, true)
+                } else {
+                    *mult -= 1;
+                    (true, false)
+                }
+            }
+            TrieNode::Branch(next) => {
+                let removed = next.remove(tuple, depth + 1);
+                (removed, next.sorted_keys.is_empty())
+            }
+        };
+        if prune {
+            self.sorted_keys.remove(idx);
+            self.children.remove(idx);
+        }
+        removed
+    }
 }
 
-struct PatternTrie {
+/// Mutable sorted prefix trie storing projected tuples for a single hypergraph pattern.
+#[derive(Debug, Clone)]
+pub struct PatternTrie {
     var_positions: Vec<usize>,
     root: TrieLevel,
+    total_tuples: usize,
+}
+
+impl PatternTrie {
+    pub fn new(var_positions: Vec<usize>) -> Self {
+        Self {
+            var_positions,
+            root: TrieLevel::empty(),
+            total_tuples: 0,
+        }
+    }
+
+    /// Builds a [`PatternTrie`] directly from an iterator of matching assertions.
+    pub fn from_assertions<'a>(
+        assertions: impl Iterator<Item = &'a Assertion>,
+        pat: &IrPattern,
+        var_order: &[String],
+        local_filters: &[IrFilter],
+    ) -> Self {
+        let tuples = extract_pattern_tuples(assertions, pat, var_order, local_filters);
+        Self::from_tuples(&tuples)
+    }
+
+    /// Builds a [`PatternTrie`] from a [`PatternTuples`] projection.
+    pub fn from_tuples(tuples: &PatternTuples) -> Self {
+        let total_tuples: usize = tuples.counts.values().sum();
+        let root = if tuples.counts.is_empty() || tuples.var_positions.is_empty() {
+            TrieLevel::empty()
+        } else {
+            TrieLevel::from_counts(&tuples.counts, 0)
+        };
+        Self {
+            var_positions: tuples.var_positions.clone(),
+            root,
+            total_tuples,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.total_tuples == 0
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.total_tuples
+    }
+
+    #[inline]
+    pub fn var_positions(&self) -> &[usize] {
+        &self.var_positions
+    }
+
+    /// Inserts a single tuple into the trie in `O(depth * log degree)`.
+    pub fn insert_tuple(&mut self, tuple: &[Atom]) {
+        if tuple.is_empty() {
+            return;
+        }
+        self.root.insert(tuple, 0);
+        self.total_tuples += 1;
+    }
+
+    /// Decrements a tuple's multiplicity and prunes empty branches bottom-up.
+    pub fn remove_tuple(&mut self, tuple: &[Atom]) -> bool {
+        if tuple.is_empty() {
+            return false;
+        }
+        let removed = self.root.remove(tuple, 0);
+        if removed {
+            self.total_tuples = self.total_tuples.saturating_sub(1);
+        }
+        removed
+    }
+}
+
+/// Executes WCOJ directly against incrementally maintained [`PatternTrie`]s, swapping
+/// only `fixed_idx` with `fixed_trie` — zero cloning or trie rebuilding.
+pub fn wcoj_with_cached_tries(
+    cached_tries: &[PatternTrie],
+    fixed_idx: usize,
+    fixed_trie: &PatternTrie,
+    var_count: usize,
+) -> Vec<Vec<Atom>> {
+    if var_count == 0
+        || fixed_trie.is_empty()
+        || cached_tries
+            .iter()
+            .enumerate()
+            .any(|(i, t)| i != fixed_idx && t.is_empty())
+    {
+        return Vec::new();
+    }
+    let refs: Vec<&PatternTrie> = cached_tries
+        .iter()
+        .enumerate()
+        .map(|(i, t)| if i == fixed_idx { fixed_trie } else { t })
+        .collect();
+    run_leapfrog_on_tries(&refs, var_count)
 }
 
 fn run_leapfrog_join(pattern_rows: &[PatternTuples], var_count: usize) -> Vec<Vec<Atom>> {
@@ -412,11 +568,16 @@ fn run_leapfrog_join_refs(pattern_rows: &[&PatternTuples], var_count: usize) -> 
 
     let tries: Vec<PatternTrie> = pattern_rows
         .iter()
-        .map(|p| PatternTrie {
-            var_positions: p.var_positions.clone(),
-            root: TrieLevel::from_counts(&p.counts, 0),
-        })
+        .map(|p| PatternTrie::from_tuples(p))
         .collect();
+    let refs: Vec<&PatternTrie> = tries.iter().collect();
+    run_leapfrog_on_tries(&refs, var_count)
+}
+
+fn run_leapfrog_on_tries(tries: &[&PatternTrie], var_count: usize) -> Vec<Vec<Atom>> {
+    if var_count == 0 || tries.iter().any(|t| t.is_empty()) {
+        return Vec::new();
+    }
 
     // Map each global variable depth to the patterns containing it + their local depth.
     let mut vars_in_patterns: Vec<Vec<(usize, usize)>> = vec![Vec::new(); var_count];

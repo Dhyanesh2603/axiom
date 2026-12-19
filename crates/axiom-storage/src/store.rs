@@ -53,6 +53,17 @@ pub enum RecoveredWalOp {
     FrameDrop(FrameId),
 }
 
+/// Summary returned by multi-segment merge compaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionReport {
+    pub segments_before: usize,
+    pub segments_after: usize,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub assertions_retained: usize,
+    pub blobs_reclaimed: usize,
+}
+
 /// Complete recovered state returned by [`StorageManager::open_or_create`].
 #[derive(Debug, Clone)]
 pub struct RecoveredStorage {
@@ -328,6 +339,56 @@ impl<V: Vfs> StorageManager<V> {
 
         self.manifest = next_manifest;
         Ok((new_seg_id, old_segments))
+    }
+
+    /// Compacts multiple immutable `.axseg` segments into a single unified `.axseg` v2
+    /// segment with a fresh deduplicated `SymbolTable` and emergent archetypes.
+    ///
+    /// Returns a no-op report when `segments.len() <= 1`.
+    pub fn compact_segments(
+        &mut self,
+        live_assertions: &[Assertion],
+        frames: Vec<FrameDescriptor>,
+    ) -> Result<CompactionReport, StorageError> {
+        let segments_before = self.manifest.segments.len();
+        let bytes_before: u64 = self
+            .manifest
+            .segments
+            .iter()
+            .map(|&id| {
+                self.vfs
+                    .read_all(&segment_filename(id))
+                    .map(|b| b.len() as u64)
+                    .unwrap_or(0)
+            })
+            .sum();
+        if segments_before <= 1 {
+            return Ok(CompactionReport {
+                segments_before,
+                segments_after: segments_before,
+                bytes_before,
+                bytes_after: bytes_before,
+                assertions_retained: live_assertions.len(),
+                blobs_reclaimed: 0,
+            });
+        }
+        let (new_seg_id, _) = self.replace_segments(live_assertions, frames)?;
+        let bytes_after = new_seg_id
+            .map(|id| {
+                self.vfs
+                    .read_all(&segment_filename(id))
+                    .map(|b| b.len() as u64)
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        Ok(CompactionReport {
+            segments_before,
+            segments_after: usize::from(new_seg_id.is_some()),
+            bytes_before,
+            bytes_after,
+            assertions_retained: live_assertions.len(),
+            blobs_reclaimed: 0,
+        })
     }
 
     /// Loads and CRC32C-verifies an immutable `.axseg` segment by ID.

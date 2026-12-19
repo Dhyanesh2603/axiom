@@ -15,8 +15,8 @@ use axiom_core::{
 };
 use axiom_index::{CausalBitmap, DistanceMetric, MultiAxisIndex};
 use axiom_storage::{
-    DEFAULT_BLOB_CHUNK_SIZE, DEFAULT_INLINE_BLOB_THRESHOLD, FrameDescriptor, OsVfs, RecoveredWalOp,
-    StorageError, StorageManager, Vfs,
+    CompactionReport, DEFAULT_BLOB_CHUNK_SIZE, DEFAULT_INLINE_BLOB_THRESHOLD, FrameDescriptor,
+    OsVfs, RecoveredWalOp, StorageError, StorageManager, Vfs,
 };
 
 use crate::config::EngineConfig;
@@ -474,6 +474,55 @@ impl<V: Vfs> AxiomEngine<V> {
             removed_segments: old_segments.len(),
             new_segment_id,
         })
+    }
+
+    /// Seals any pending unsealed assertions and atomically compacts multiple `.axseg`
+    /// segments into a single unified `.axseg` v2 segment, invalidating obsolete
+    /// `BufferPool` entries and sweeping unreferenced `.axblob` files.
+    pub fn compact_segments(&mut self) -> Result<CompactionReport, EngineError> {
+        if !self.unsealed_assertions.is_empty() {
+            let _ = self.seal_segment()?;
+        }
+
+        let mut live_bitmap = CausalBitmap::new();
+        for cache in self.frame_caches.values() {
+            live_bitmap.union_with(&cache.closure);
+        }
+
+        let mut retained = Vec::with_capacity(live_bitmap.len());
+        let mut retained_map = BTreeMap::new();
+        for seq in live_bitmap.iter() {
+            if let Some(aid) = self.index.causal.aid_of(seq)
+                && let Some(assertion) = self.assertions.get(&aid)
+            {
+                retained.push(assertion.clone());
+                retained_map.insert(aid, assertion.clone());
+            }
+        }
+
+        let old_segments = self.storage.manifest().segments.clone();
+        let frame_descs: Vec<FrameDescriptor> = self
+            .frames
+            .values()
+            .map(FrameDescriptor::from_frame)
+            .collect();
+        let mut report = self.storage.compact_segments(&retained, frame_descs)?;
+        if report.segments_before > 1 {
+            for &old_id in &old_segments {
+                self.buffer_pool.invalidate_segment(old_id);
+            }
+            if retained_map.len() != self.assertions.len() {
+                self.assertions = retained_map;
+                self.index =
+                    MultiAxisIndex::rebuild_from_assertions(self.assertions.values(), &self.slots);
+                self.rebuild_all_frame_caches();
+            }
+        }
+
+        let live_blobs = collect_live_blob_hashes(self.assertions.values());
+        let blob_gc = self.storage.blob_store().gc_sweep(&live_blobs)?;
+        report.blobs_reclaimed = blob_gc.deleted_blobs;
+        Ok(report)
     }
 
     /// Registers a declarative [`SlotKeySpec`] for `kind` and rebuilds indexes/caches.
