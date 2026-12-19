@@ -4,13 +4,19 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use axiom_core::{Assertion, AssertionId, CausalFrontier, HlcTimestamp};
 
-/// Bidirectional adjacency index over `supersedes` and `causes` DAGs plus assertion timestamps.
+use crate::bitmap::{CausalBitmap, SeqId};
+
+/// Bidirectional adjacency index over `supersedes` and `causes` DAGs plus dense `SeqId`s
+/// and assertion timestamps.
 ///
 /// Reverse adjacency (`superseded_by`, `caused_by`) enables:
 /// - **O(reverse-degree)** frame-scoped supersession checks (`is_superseded_in`)
 /// - Forward causal impact queries (`trace_effects`) without scanning the store
+/// - Dense [`SeqId`] mapping powering copy-on-write [`CausalBitmap`] visibility checks
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CausalDagIndex {
+    aid_to_seq: BTreeMap<AssertionId, SeqId>,
+    seq_to_aid: Vec<AssertionId>,
     timestamps: BTreeMap<AssertionId, HlcTimestamp>,
     supersedes: BTreeMap<AssertionId, BTreeSet<AssertionId>>,
     superseded_by: BTreeMap<AssertionId, BTreeSet<AssertionId>>,
@@ -23,8 +29,13 @@ impl CausalDagIndex {
         Self::default()
     }
 
-    /// Inserts an assertion's timestamp and forward/reverse causal edges.
+    /// Inserts an assertion's dense `SeqId`, timestamp, and forward/reverse causal edges.
     pub fn insert(&mut self, assertion: &Assertion) {
+        if !self.aid_to_seq.contains_key(&assertion.aid) {
+            let seq = SeqId(u32::try_from(self.seq_to_aid.len()).expect("SeqId u32 overflow"));
+            self.aid_to_seq.insert(assertion.aid, seq);
+            self.seq_to_aid.push(assertion.aid);
+        }
         self.timestamps.insert(assertion.aid, assertion.t_assert);
 
         if !assertion.supersedes.is_empty() {
@@ -53,6 +64,67 @@ impl CausalDagIndex {
     #[inline]
     pub fn contains(&self, aid: AssertionId) -> bool {
         self.timestamps.contains_key(&aid)
+    }
+
+    #[inline]
+    pub fn seq_of(&self, aid: AssertionId) -> Option<SeqId> {
+        self.aid_to_seq.get(&aid).copied()
+    }
+
+    #[inline]
+    pub fn aid_of(&self, seq: SeqId) -> Option<AssertionId> {
+        self.seq_to_aid.get(seq.0 as usize).copied()
+    }
+
+    /// Computes the full causal closure bitmap reachable backwards from `seeds`.
+    pub fn closure_bitmap_from(
+        &self,
+        seeds: impl IntoIterator<Item = AssertionId>,
+    ) -> CausalBitmap {
+        let mut bitmap = CausalBitmap::new();
+        let mut queue: VecDeque<AssertionId> = seeds.into_iter().collect();
+
+        while let Some(aid) = queue.pop_front() {
+            let Some(seq) = self.seq_of(aid) else {
+                continue;
+            };
+            if !bitmap.insert(seq) {
+                continue;
+            }
+            if let Some(sups) = self.supersedes.get(&aid) {
+                for &p in sups {
+                    if self.seq_of(p).is_some_and(|ps| !bitmap.contains(ps)) {
+                        queue.push_back(p);
+                    }
+                }
+            }
+            if let Some(cs) = self.causes.get(&aid) {
+                for &p in cs {
+                    if self.seq_of(p).is_some_and(|ps| !bitmap.contains(ps)) {
+                        queue.push_back(p);
+                    }
+                }
+            }
+        }
+        bitmap
+    }
+
+    /// Computes the bitmap of assertions superseded by any member of `closure`.
+    pub fn superseded_bitmap_for_closure(&self, closure: &CausalBitmap) -> CausalBitmap {
+        let mut superseded = CausalBitmap::new();
+        for seq in closure.iter() {
+            let aid = self.seq_to_aid[seq.0 as usize];
+            if let Some(targets) = self.supersedes.get(&aid) {
+                for &target in targets {
+                    if let Some(t_seq) = self.seq_of(target)
+                        && closure.contains(t_seq)
+                    {
+                        superseded.insert(t_seq);
+                    }
+                }
+            }
+        }
+        superseded
     }
 
     #[inline]

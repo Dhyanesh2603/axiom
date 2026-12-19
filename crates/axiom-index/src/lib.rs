@@ -5,12 +5,14 @@
 //! - [`SlotKeyIndex`] (`SlotKey -> Assertions`) for fast strict conflict candidate lookup
 //! - [`MultiAxisIndex`] uniting all four with idempotent insertion and deterministic recovery rebuild
 
+pub mod bitmap;
 pub mod causal;
 pub mod identity;
 pub mod incidence;
 pub mod multi;
 pub mod slot;
 
+pub use bitmap::{CausalBitmap, SeqId};
 pub use causal::CausalDagIndex;
 pub use identity::IdentityIndex;
 pub use incidence::IncidenceIndex;

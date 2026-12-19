@@ -10,11 +10,19 @@ use axiom_core::{
     MergeReport, PolicyId, PolicyTable, ResolutionPolicy, RoleId, SlotConflict, SlotKey,
     SlotKeySpec, SlotSchemaRegistry, TimelineEntry, ValidInterval,
 };
-use axiom_index::MultiAxisIndex;
+use axiom_index::{CausalBitmap, MultiAxisIndex};
 use axiom_storage::{FrameDescriptor, OsVfs, StorageManager, Vfs};
 
 use crate::config::EngineConfig;
 use crate::error::EngineError;
+
+/// Cached incremental causal state per `Frame` powered by copy-on-write [`CausalBitmap`].
+#[derive(Debug, Clone, Default)]
+struct FrameCache {
+    closure: CausalBitmap,
+    superseded: CausalBitmap,
+    frontier_tips: BTreeSet<AssertionId>,
+}
 
 /// Durable, crash-safe embedded Causal Hyper-Fabric storage engine.
 #[derive(Debug)]
@@ -26,6 +34,7 @@ pub struct AxiomEngine<V: Vfs> {
     clock: HlcClock,
     assertions: BTreeMap<AssertionId, Assertion>,
     frames: BTreeMap<FrameId, Frame>,
+    frame_caches: BTreeMap<FrameId, FrameCache>,
     index: MultiAxisIndex,
     /// Assertions committed to WAL that have not yet been sealed into an immutable `.axseg`.
     unsealed_assertions: Vec<AssertionId>,
@@ -132,6 +141,11 @@ impl<V: Vfs> AxiomEngine<V> {
             clock.observe(ts, ts.physical_ms);
         }
 
+        let mut frame_caches = BTreeMap::new();
+        for (&fid, frame) in &frames {
+            frame_caches.insert(fid, build_frame_cache(&index, frame));
+        }
+
         Ok(Self {
             config,
             storage,
@@ -140,6 +154,7 @@ impl<V: Vfs> AxiomEngine<V> {
             clock,
             assertions,
             frames,
+            frame_caches,
             index,
             unsealed_assertions,
             slots,
@@ -184,10 +199,11 @@ impl<V: Vfs> AxiomEngine<V> {
         self.unsealed_assertions.len()
     }
 
-    /// Registers a declarative [`SlotKeySpec`] for `kind` and rebuilds the `SlotKeyIndex`.
+    /// Registers a declarative [`SlotKeySpec`] for `kind` and rebuilds indexes/caches.
     pub fn register_slot_key(&mut self, kind: KindId, spec: SlotKeySpec) {
         self.slots.register(kind, spec);
         self.index = MultiAxisIndex::rebuild_from_assertions(self.assertions.values(), &self.slots);
+        self.rebuild_all_frame_caches();
     }
 
     pub fn define_policy(&mut self, policy_id: PolicyId, default_policy: ResolutionPolicy) {
@@ -240,7 +256,6 @@ impl<V: Vfs> AxiomEngine<V> {
             (frame.policy, frame.valid_at)
         };
 
-        let mut reachable = self.reachable_ids(frame_id)?;
         let mut staged: BTreeMap<AssertionId, &Assertion> = BTreeMap::new();
         let mut staged_superseded: BTreeSet<AssertionId> = BTreeSet::new();
 
@@ -252,9 +267,17 @@ impl<V: Vfs> AxiomEngine<V> {
                 )));
             }
 
-            // Axiom 3 (causal closure) & Axiom 6 (strict HLC monotonicity).
+            let cache = &self.frame_caches[&frame_id];
+
+            // Axiom 3 (causal closure) & Axiom 6 (strict HLC monotonicity) — O(1) bitmap check.
             for parent_id in assertion.supersedes.iter().chain(assertion.causes.iter()) {
-                if !reachable.contains(parent_id) {
+                let in_frame = self
+                    .index
+                    .causal
+                    .seq_of(*parent_id)
+                    .is_some_and(|s| cache.closure.contains(s))
+                    || staged.contains_key(parent_id);
+                if !in_frame {
                     return Err(EngineError::Core(AxiomError::DanglingSupersession {
                         assertion: assertion.aid,
                         missing: *parent_id,
@@ -278,7 +301,7 @@ impl<V: Vfs> AxiomEngine<V> {
                 }
             }
 
-            // Axiom 8: Strict Slot-Key conflict check via SlotKeyIndex + CausalDagIndex.
+            // Axiom 8: Strict Slot-Key conflict check — O(1) per slot candidate via bitmaps.
             if assertion.op == AssertionOp::Assert
                 && self.policies.resolve(policy_id, assertion.kind) == ResolutionPolicy::Strict
             {
@@ -289,11 +312,13 @@ impl<V: Vfs> AxiomEngine<V> {
                         for &cand_id in cands {
                             if assertion.supersedes.contains(&cand_id)
                                 || staged_superseded.contains(&cand_id)
-                                || !reachable.contains(&cand_id)
                             {
                                 continue;
                             }
-                            if self.index.causal.is_superseded_in(cand_id, &reachable) {
+                            let Some(seq) = self.index.causal.seq_of(cand_id) else {
+                                continue;
+                            };
+                            if !cache.closure.contains(seq) || cache.superseded.contains(seq) {
                                 continue;
                             }
                             let existing = &self.assertions[&cand_id];
@@ -337,7 +362,6 @@ impl<V: Vfs> AxiomEngine<V> {
             }
 
             staged_superseded.extend(assertion.supersedes.iter().copied());
-            reachable.insert(assertion.aid);
             staged.insert(assertion.aid, assertion);
         }
 
@@ -357,12 +381,17 @@ impl<V: Vfs> AxiomEngine<V> {
         if let Some(frame) = self.frames.get_mut(&frame_id) {
             frame.overlay.extend(added_ids);
         }
+        if let Some(cache) = self.frame_caches.get_mut(&frame_id) {
+            for assertion in batch {
+                apply_assertion_to_cache(&self.index, cache, assertion);
+            }
+        }
 
         self.maybe_auto_seal()?;
         Ok(())
     }
 
-    /// **Fork (`fork(base)`):** Durably records a lightweight O(1) child frame.
+    /// **Fork (`fork(base)`):** True O(1) copy-on-write bitmap clone — zero DAG traversal!
     pub fn fork(&mut self, base_id: FrameId, new_fid: FrameId) -> Result<FrameId, EngineError> {
         if self.frames.contains_key(&new_fid) {
             return Err(EngineError::Core(AxiomError::DuplicateFrame(new_fid)));
@@ -373,7 +402,8 @@ impl<V: Vfs> AxiomEngine<V> {
             .ok_or(AxiomError::FrameNotFound(base_id))?;
         let policy = base.policy;
         let valid_at = base.valid_at;
-        let cut = self.current_frontier(base_id)?;
+        let cloned_cache = self.frame_caches[&base_id].clone();
+        let cut = CausalFrontier::from_tips(cloned_cache.frontier_tips.iter().copied());
 
         let frame = Frame {
             fid: new_fid,
@@ -387,6 +417,7 @@ impl<V: Vfs> AxiomEngine<V> {
         let desc = FrameDescriptor::from_frame(&frame);
         self.storage.commit_frame_create(&desc)?;
         self.frames.insert(new_fid, frame);
+        self.frame_caches.insert(new_fid, cloned_cache);
         Ok(new_fid)
     }
 
@@ -406,16 +437,30 @@ impl<V: Vfs> AxiomEngine<V> {
             .get(&base_id)
             .ok_or(AxiomError::FrameNotFound(base_id))?
             .policy;
-        let chosen_cut = match cut {
+        let (chosen_cut, cache) = match cut {
             Some(c) => {
                 for aid in c.iter() {
                     if !self.index.causal.contains(*aid) {
                         return Err(EngineError::Core(AxiomError::AssertionNotFound(*aid)));
                     }
                 }
-                c
+                let dummy = Frame {
+                    fid: pinned_fid,
+                    base: Some(base_id),
+                    cut: c.clone(),
+                    overlay: BTreeSet::new(),
+                    valid_at,
+                    policy,
+                    read_only: true,
+                };
+                let cache = build_frame_cache(&self.index, &dummy);
+                (c, cache)
             }
-            None => self.current_frontier(base_id)?,
+            None => {
+                let cloned = self.frame_caches[&base_id].clone();
+                let c = CausalFrontier::from_tips(cloned.frontier_tips.iter().copied());
+                (c, cloned)
+            }
         };
 
         let frame = Frame {
@@ -430,6 +475,7 @@ impl<V: Vfs> AxiomEngine<V> {
         let desc = FrameDescriptor::from_frame(&frame);
         self.storage.commit_frame_create(&desc)?;
         self.frames.insert(pinned_fid, frame);
+        self.frame_caches.insert(pinned_fid, cache);
         Ok(pinned_fid)
     }
 
@@ -455,19 +501,25 @@ impl<V: Vfs> AxiomEngine<V> {
     }
 
     pub fn current_frontier(&self, frame_id: FrameId) -> Result<CausalFrontier, EngineError> {
-        let closure = self.reachable_ids(frame_id)?;
-        Ok(self.index.causal.frontier_of(&closure))
+        let cache = self
+            .frame_caches
+            .get(&frame_id)
+            .ok_or(AxiomError::FrameNotFound(frame_id))?;
+        Ok(CausalFrontier::from_tips(
+            cache.frontier_tips.iter().copied(),
+        ))
     }
 
     pub fn reachable_ids(&self, frame_id: FrameId) -> Result<BTreeSet<AssertionId>, EngineError> {
-        let frame = self
-            .frames
+        let cache = self
+            .frame_caches
             .get(&frame_id)
             .ok_or(AxiomError::FrameNotFound(frame_id))?;
-        Ok(self
-            .index
-            .causal
-            .closure_from(frame.cut.iter().chain(frame.overlay.iter()).copied()))
+        Ok(cache
+            .closure
+            .iter()
+            .filter_map(|seq| self.index.causal.aid_of(seq))
+            .collect())
     }
 
     pub fn is_active(&self, frame_id: FrameId, aid: AssertionId) -> Result<bool, EngineError> {
@@ -476,8 +528,8 @@ impl<V: Vfs> AxiomEngine<V> {
             .get(&frame_id)
             .ok_or(AxiomError::FrameNotFound(frame_id))?
             .valid_at;
-        let closure = self.reachable_ids(frame_id)?;
-        Ok(self.is_active_in_closure(aid, &closure, valid_at))
+        let cache = &self.frame_caches[&frame_id];
+        Ok(self.is_active_in_cache(aid, cache, valid_at))
     }
 
     pub fn active_assertions(&self, frame_id: FrameId) -> Result<Vec<&Assertion>, EngineError> {
@@ -486,11 +538,23 @@ impl<V: Vfs> AxiomEngine<V> {
             .get(&frame_id)
             .ok_or(AxiomError::FrameNotFound(frame_id))?
             .valid_at;
-        let closure = self.reachable_ids(frame_id)?;
-        Ok(self
-            .active_ids_in_closure(&closure, valid_at)
-            .into_iter()
-            .map(|aid| &self.assertions[&aid])
+        let cache = &self.frame_caches[&frame_id];
+        Ok(cache
+            .closure
+            .difference_iter(&cache.superseded)
+            .filter_map(|seq| {
+                let aid = self.index.causal.aid_of(seq)?;
+                let a = &self.assertions[&aid];
+                if a.op != AssertionOp::Assert {
+                    return None;
+                }
+                if let Some(t) = valid_at
+                    && !a.t_valid.contains(t)
+                {
+                    return None;
+                }
+                Some(a)
+            })
             .collect())
     }
 
@@ -539,32 +603,47 @@ impl<V: Vfs> AxiomEngine<V> {
         Ok(result)
     }
 
-    /// **Diff (`diff(left, right)`):** Exact symmetric frontier delta between two frames.
+    /// **Diff (`diff(left, right)`):** Bitwise chunked diff skipping shared `Arc` chunks in O(1)!
     pub fn diff(&self, left_id: FrameId, right_id: FrameId) -> Result<FrameDiff, EngineError> {
-        let left_set = self.reachable_ids(left_id)?;
-        let right_set = self.reachable_ids(right_id)?;
+        let left_cache = self
+            .frame_caches
+            .get(&left_id)
+            .ok_or(AxiomError::FrameNotFound(left_id))?;
+        let right_cache = self
+            .frame_caches
+            .get(&right_id)
+            .ok_or(AxiomError::FrameNotFound(right_id))?;
 
         let mut added = Vec::new();
         let mut retracted = Vec::new();
         let mut superseded_set = BTreeSet::new();
 
-        for aid in right_set.difference(&left_set) {
-            let assertion = &self.assertions[aid];
+        for seq in right_cache.closure.difference_iter(&left_cache.closure) {
+            let aid = self.index.causal.aid_of(seq).expect("valid seq");
+            let assertion = &self.assertions[&aid];
             match assertion.op {
-                AssertionOp::Assert => added.push(*aid),
-                AssertionOp::Retract => retracted.push(*aid),
+                AssertionOp::Assert => added.push(aid),
+                AssertionOp::Retract => retracted.push(aid),
             }
             for &target in &assertion.supersedes {
-                if left_set.contains(&target) {
+                if self
+                    .index
+                    .causal
+                    .seq_of(target)
+                    .is_some_and(|ts| left_cache.closure.contains(ts))
+                {
                     superseded_set.insert(target);
                 }
             }
         }
 
-        let removed_from_right_view = left_set
-            .difference(&right_set)
-            .copied()
-            .filter(|aid| self.assertions[aid].op == AssertionOp::Assert)
+        let removed_from_right_view = left_cache
+            .closure
+            .difference_iter(&right_cache.closure)
+            .filter_map(|seq| {
+                let aid = self.index.causal.aid_of(seq)?;
+                (self.assertions[&aid].op == AssertionOp::Assert).then_some(aid)
+            })
             .collect();
 
         Ok(FrameDiff {
@@ -601,16 +680,50 @@ impl<V: Vfs> AxiomEngine<V> {
             return Err(EngineError::Core(AxiomError::FrameNotFound(source_id)));
         }
 
-        let target_set = self.reachable_ids(target_id)?;
-        let source_set = self.reachable_ids(source_id)?;
-        let lca_set: BTreeSet<AssertionId> =
-            target_set.intersection(&source_set).copied().collect();
-        let combined: BTreeSet<AssertionId> = target_set.union(&source_set).copied().collect();
-        let imported: Vec<AssertionId> = source_set.difference(&target_set).copied().collect();
+        let target_cache = &self.frame_caches[&target_id];
+        let source_cache = &self.frame_caches[&source_id];
+        let imported: Vec<AssertionId> = source_cache
+            .closure
+            .difference_iter(&target_cache.closure)
+            .filter_map(|seq| self.index.causal.aid_of(seq))
+            .collect();
+        let target_set: BTreeSet<AssertionId> = target_cache
+            .closure
+            .iter()
+            .filter_map(|seq| self.index.causal.aid_of(seq))
+            .collect();
+        let source_set: BTreeSet<AssertionId> = source_cache
+            .closure
+            .iter()
+            .filter_map(|seq| self.index.causal.aid_of(seq))
+            .collect();
+        let lca_set: BTreeSet<AssertionId> = target_cache
+            .closure
+            .intersection_iter(&source_cache.closure)
+            .filter_map(|seq| self.index.causal.aid_of(seq))
+            .collect();
+        let mut combined_bitmap = target_cache.closure.clone();
+        combined_bitmap.union_with(&source_cache.closure);
+        let combined_superseded = self
+            .index
+            .causal
+            .superseded_bitmap_for_closure(&combined_bitmap);
 
         let mut by_slot: BTreeMap<SlotKey, Vec<AssertionId>> = BTreeMap::new();
-        for aid in self.active_ids_in_closure(&combined, target_valid_at) {
-            let key = self.slots.slot_key_for(&self.assertions[&aid]);
+        for seq in combined_bitmap.difference_iter(&combined_superseded) {
+            let Some(aid) = self.index.causal.aid_of(seq) else {
+                continue;
+            };
+            let a = &self.assertions[&aid];
+            if a.op != AssertionOp::Assert {
+                continue;
+            }
+            if let Some(t) = target_valid_at
+                && !a.t_valid.contains(t)
+            {
+                continue;
+            }
+            let key = self.slots.slot_key_for(a);
             if matches!(key, SlotKey::Keyed { .. }) {
                 by_slot.entry(key).or_default().push(aid);
             }
@@ -730,6 +843,8 @@ impl<V: Vfs> AxiomEngine<V> {
         if let Some(target) = self.frames.get_mut(&target_id) {
             target.overlay.extend(imported.iter().copied());
             target.overlay.extend(resolution_assertions.iter().copied());
+            let rebuilt = build_frame_cache(&self.index, target);
+            self.frame_caches.insert(target_id, rebuilt);
         }
 
         self.maybe_auto_seal()?;
@@ -743,7 +858,7 @@ impl<V: Vfs> AxiomEngine<V> {
         })
     }
 
-    /// **Document Projection (indexed via `IdentityIndex` + `CausalDagIndex`).**
+    /// **Document Projection — O(1) bitmap visibility check per candidate!**
     pub fn project_document(
         &self,
         frame_id: FrameId,
@@ -754,7 +869,7 @@ impl<V: Vfs> AxiomEngine<V> {
             .get(&frame_id)
             .ok_or(AxiomError::FrameNotFound(frame_id))?
             .valid_at;
-        let closure = self.reachable_ids(frame_id)?;
+        let cache = &self.frame_caches[&frame_id];
         let subject_role = self.slots.subject_role();
 
         let mut fields: BTreeMap<(KindId, RoleId), Vec<Atom>> = BTreeMap::new();
@@ -762,7 +877,7 @@ impl<V: Vfs> AxiomEngine<V> {
 
         if let Some(candidates) = self.index.identity.lookup(entity) {
             for &aid in candidates {
-                if !self.is_active_in_closure(aid, &closure, valid_at) {
+                if !self.is_active_in_cache(aid, cache, valid_at) {
                     continue;
                 }
                 let assertion = &self.assertions[&aid];
@@ -787,7 +902,7 @@ impl<V: Vfs> AxiomEngine<V> {
         })
     }
 
-    /// **Hypergraph Neighborhood Projection (indexed via `IncidenceIndex`).**
+    /// **Hypergraph Neighborhood Projection — O(1) bitmap visibility check!**
     pub fn project_hypergraph(
         &self,
         frame_id: FrameId,
@@ -799,11 +914,11 @@ impl<V: Vfs> AxiomEngine<V> {
             .get(&frame_id)
             .ok_or(AxiomError::FrameNotFound(frame_id))?
             .valid_at;
-        let closure = self.reachable_ids(frame_id)?;
+        let cache = &self.frame_caches[&frame_id];
         let mut matches = Vec::new();
         if let Some(candidates) = self.index.incidence.lookup_role_atom(role, atom) {
             for &aid in candidates {
-                if self.is_active_in_closure(aid, &closure, valid_at) {
+                if self.is_active_in_cache(aid, cache, valid_at) {
                     matches.push(&self.assertions[&aid]);
                 }
             }
@@ -811,7 +926,7 @@ impl<V: Vfs> AxiomEngine<V> {
         Ok(matches)
     }
 
-    /// **Kind-Scoped Hypergraph Probe (indexed via `IncidenceIndex`).**
+    /// **Kind-Scoped Hypergraph Probe — O(1) bitmap visibility check!**
     pub fn project_by_kind_role(
         &self,
         frame_id: FrameId,
@@ -824,11 +939,11 @@ impl<V: Vfs> AxiomEngine<V> {
             .get(&frame_id)
             .ok_or(AxiomError::FrameNotFound(frame_id))?
             .valid_at;
-        let closure = self.reachable_ids(frame_id)?;
+        let cache = &self.frame_caches[&frame_id];
         let mut matches = Vec::new();
         if let Some(candidates) = self.index.incidence.lookup_kind_role_atom(kind, role, atom) {
             for &aid in candidates {
-                if self.is_active_in_closure(aid, &closure, valid_at) {
+                if self.is_active_in_cache(aid, cache, valid_at) {
                     matches.push(&self.assertions[&aid]);
                 }
             }
@@ -836,7 +951,7 @@ impl<V: Vfs> AxiomEngine<V> {
         Ok(matches)
     }
 
-    /// **Timeline Projection (indexed via `IdentityIndex`), ordered by `(t_assert, aid)`.**
+    /// **Timeline Projection — O(1) bitmap visibility check!**
     pub fn project_timeline(
         &self,
         frame_id: FrameId,
@@ -847,17 +962,20 @@ impl<V: Vfs> AxiomEngine<V> {
             .get(&frame_id)
             .ok_or(AxiomError::FrameNotFound(frame_id))?
             .valid_at;
-        let closure = self.reachable_ids(frame_id)?;
+        let cache = &self.frame_caches[&frame_id];
         let mut entries = Vec::new();
 
         if let Some(candidates) = self.index.identity.lookup(entity) {
             for &aid in candidates {
-                if !closure.contains(&aid) {
+                let Some(seq) = self.index.causal.seq_of(aid) else {
+                    continue;
+                };
+                if !cache.closure.contains(seq) {
                     continue;
                 }
                 entries.push(TimelineEntry {
                     assertion: self.assertions[&aid].clone(),
-                    active_in_frame: self.is_active_in_closure(aid, &closure, valid_at),
+                    active_in_frame: self.is_active_in_cache(aid, cache, valid_at),
                 });
             }
         }
@@ -1002,6 +1120,38 @@ impl<V: Vfs> AxiomEngine<V> {
             self.seal_segment()?;
         }
         Ok(())
+    }
+
+    fn rebuild_all_frame_caches(&mut self) {
+        self.frame_caches.clear();
+        for (&fid, frame) in &self.frames {
+            self.frame_caches
+                .insert(fid, build_frame_cache(&self.index, frame));
+        }
+    }
+
+    fn is_active_in_cache(
+        &self,
+        aid: AssertionId,
+        cache: &FrameCache,
+        valid_at: Option<i64>,
+    ) -> bool {
+        let Some(seq) = self.index.causal.seq_of(aid) else {
+            return false;
+        };
+        if !cache.closure.contains(seq) || cache.superseded.contains(seq) {
+            return false;
+        }
+        let assertion = &self.assertions[&aid];
+        if assertion.op != AssertionOp::Assert {
+            return false;
+        }
+        if let Some(t) = valid_at
+            && !assertion.t_valid.contains(t)
+        {
+            return false;
+        }
+        true
     }
 
     fn is_active_in_closure(
@@ -1221,4 +1371,37 @@ fn intervals_conflict(a: ValidInterval, b: ValidInterval, valid_at: Option<i64>)
         Some(t) => a.contains(t) && b.contains(t),
         None => a.overlaps(b),
     }
+}
+
+fn build_frame_cache(index: &MultiAxisIndex, frame: &Frame) -> FrameCache {
+    let closure = index
+        .causal
+        .closure_bitmap_from(frame.cut.iter().chain(frame.overlay.iter()).copied());
+    let superseded = index.causal.superseded_bitmap_for_closure(&closure);
+    let closure_set: BTreeSet<AssertionId> = closure
+        .iter()
+        .filter_map(|seq| index.causal.aid_of(seq))
+        .collect();
+    let frontier_tips = index.causal.frontier_of(&closure_set).tips().clone();
+    FrameCache {
+        closure,
+        superseded,
+        frontier_tips,
+    }
+}
+
+fn apply_assertion_to_cache(index: &MultiAxisIndex, cache: &mut FrameCache, assertion: &Assertion) {
+    if let Some(seq) = index.causal.seq_of(assertion.aid) {
+        cache.closure.insert(seq);
+    }
+    for &sup in &assertion.supersedes {
+        if let Some(sup_seq) = index.causal.seq_of(sup) {
+            cache.superseded.insert(sup_seq);
+        }
+        cache.frontier_tips.remove(&sup);
+    }
+    for &cause in &assertion.causes {
+        cache.frontier_tips.remove(&cause);
+    }
+    cache.frontier_tips.insert(assertion.aid);
 }
