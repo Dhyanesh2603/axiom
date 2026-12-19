@@ -6,5 +6,7 @@ pub mod engine;
 pub mod error;
 
 pub use config::EngineConfig;
-pub use engine::{AxiomEngine, DualStrataStats, GcReport};
+pub use engine::{
+    AxiomEngine, DualStrataStats, FrameTxSnapshot, GcReport, TxCommitReceipt, TxWaveItem,
+};
 pub use error::EngineError;

@@ -52,6 +52,36 @@ pub struct GcReport {
     pub new_segment_id: Option<u64>,
 }
 
+/// Lightweight snapshot handed to an ephemeral-frame transaction at `begin_tx()`.
+#[derive(Debug, Clone)]
+pub struct FrameTxSnapshot {
+    pub parent_frame: FrameId,
+    pub closure: CausalBitmap,
+    pub superseded: CausalBitmap,
+    pub frontier_tips: BTreeSet<AssertionId>,
+    pub valid_at: Option<i64>,
+    pub policy: PolicyId,
+    pub subject_role: RoleId,
+    pub clock_snapshot: HlcClock,
+}
+
+/// Prepared ephemeral transaction submitted to [`AxiomEngine::commit_tx_wave`].
+#[derive(Debug, Clone)]
+pub struct TxWaveItem {
+    pub parent_frame: FrameId,
+    pub actor: Identity,
+    pub staged: Vec<Assertion>,
+}
+
+/// Commit receipt returned for an accepted transaction inside a group-commit wave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxCommitReceipt {
+    pub parent_frame: FrameId,
+    pub committed_assertions: Vec<AssertionId>,
+    pub resolution_assertions: Vec<AssertionId>,
+    pub coexisting_conflicts: Vec<SlotConflict>,
+}
+
 /// Durable, crash-safe embedded Causal Hyper-Fabric storage engine.
 #[derive(Debug)]
 pub struct AxiomEngine<V: Vfs> {
@@ -446,6 +476,408 @@ impl<V: Vfs> AxiomEngine<V> {
             .ok_or(AxiomError::FrameNotFound(fid))?;
         frame.policy = policy;
         Ok(())
+    }
+
+    /// Captures an O(1) `Arc`-shared snapshot of `fid` for an ephemeral-frame transaction.
+    pub fn snapshot_frame_tx(&self, fid: FrameId) -> Result<FrameTxSnapshot, EngineError> {
+        let frame = self
+            .frames
+            .get(&fid)
+            .ok_or(AxiomError::FrameNotFound(fid))?;
+        if frame.read_only {
+            return Err(EngineError::Core(AxiomError::ReadOnlyPinnedFrame(fid)));
+        }
+        let cache = self.frame_caches[&fid].clone();
+        Ok(FrameTxSnapshot {
+            parent_frame: fid,
+            closure: cache.closure,
+            superseded: cache.superseded,
+            frontier_tips: cache.frontier_tips,
+            valid_at: frame.valid_at,
+            policy: frame.policy,
+            subject_role: self.slots.subject_role(),
+            clock_snapshot: self.clock.clone(),
+        })
+    }
+
+    /// Validates and commits a wave of ephemeral-frame transactions using **Hybrid Causal
+    /// Concurrency Control**:
+    /// - `Strict` slot conflicts abort *only* the offending transaction.
+    /// - `LastWriteWins`, `Coexist`, and `Lattice` slots resolve deterministically.
+    /// - All accepted transactions in the wave are persisted in **one WAL append + one `fsync`**.
+    pub fn commit_tx_wave(
+        &mut self,
+        wave: Vec<TxWaveItem>,
+    ) -> Vec<Result<TxCommitReceipt, EngineError>> {
+        let mut results: Vec<Option<Result<TxCommitReceipt, EngineError>>> =
+            std::iter::repeat_with(|| None).take(wave.len()).collect();
+        let mut wave_assertions: BTreeMap<AssertionId, Assertion> = BTreeMap::new();
+        let mut wave_frame_added: BTreeMap<FrameId, Vec<AssertionId>> = BTreeMap::new();
+        let mut wave_frame_superseded: BTreeMap<FrameId, BTreeSet<AssertionId>> = BTreeMap::new();
+        let mut temp_clock = self.clock.clone();
+
+        let mut accepted_indices: Vec<usize> = Vec::new();
+        let mut accepted_batches: Vec<(FrameId, Vec<Assertion>)> = Vec::new();
+        let mut accepted_receipts: Vec<TxCommitReceipt> = Vec::new();
+        let mut wal_entries = Vec::new();
+
+        for (idx, item) in wave.into_iter().enumerate() {
+            let (policy_id, valid_at) = match self.frames.get(&item.parent_frame) {
+                None => {
+                    results[idx] = Some(Err(EngineError::Core(AxiomError::FrameNotFound(
+                        item.parent_frame,
+                    ))));
+                    continue;
+                }
+                Some(f) if f.read_only => {
+                    results[idx] = Some(Err(EngineError::Core(AxiomError::ReadOnlyPinnedFrame(
+                        item.parent_frame,
+                    ))));
+                    continue;
+                }
+                Some(f) => (f.policy, f.valid_at),
+            };
+            if item.staged.is_empty() {
+                results[idx] = Some(Ok(TxCommitReceipt {
+                    parent_frame: item.parent_frame,
+                    committed_assertions: Vec::new(),
+                    resolution_assertions: Vec::new(),
+                    coexisting_conflicts: Vec::new(),
+                }));
+                continue;
+            }
+
+            let cache = &self.frame_caches[&item.parent_frame];
+            let prior_wave_added = wave_frame_added
+                .get(&item.parent_frame)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let prior_wave_sup = wave_frame_superseded.get(&item.parent_frame);
+
+            let mut tx_staged_map: BTreeMap<AssertionId, Assertion> = BTreeMap::new();
+            let mut tx_superseded: BTreeSet<AssertionId> = BTreeSet::new();
+            let mut tx_all_batch: Vec<Assertion> = Vec::new();
+            let mut tx_committed_ids: Vec<AssertionId> = Vec::new();
+            let mut tx_resolution_ids: Vec<AssertionId> = Vec::new();
+            let mut tx_coexisting: Vec<SlotConflict> = Vec::new();
+            let mut tx_clock = temp_clock.clone();
+            let mut tx_error: Option<EngineError> = None;
+
+            for assertion in &item.staged {
+                if let Err(err) = assertion.validate_local() {
+                    tx_error = Some(EngineError::Core(err));
+                    break;
+                }
+                if self.assertions.contains_key(&assertion.aid)
+                    || wave_assertions.contains_key(&assertion.aid)
+                    || tx_staged_map.contains_key(&assertion.aid)
+                {
+                    tx_error = Some(EngineError::Core(AxiomError::DuplicateAssertion(
+                        assertion.aid,
+                    )));
+                    break;
+                }
+
+                // Axiom 3 (causal closure) & Axiom 6 (strict HLC monotonicity).
+                let mut parent_err = None;
+                for parent_id in assertion.supersedes.iter().chain(assertion.causes.iter()) {
+                    let in_parent_cache = self
+                        .index
+                        .causal
+                        .seq_of(*parent_id)
+                        .is_some_and(|s| cache.closure.contains(s));
+                    let in_wave = prior_wave_added.contains(parent_id);
+                    let in_tx = tx_staged_map.contains_key(parent_id);
+                    if !in_parent_cache && !in_wave && !in_tx {
+                        parent_err = Some(EngineError::Core(AxiomError::DanglingSupersession {
+                            assertion: assertion.aid,
+                            missing: *parent_id,
+                        }));
+                        break;
+                    }
+                    let parent_ts = tx_staged_map
+                        .get(parent_id)
+                        .map(|a| a.t_assert)
+                        .or_else(|| wave_assertions.get(parent_id).map(|a| a.t_assert))
+                        .or_else(|| self.index.causal.timestamp_of(*parent_id));
+                    let Some(parent_ts) = parent_ts else {
+                        parent_err =
+                            Some(EngineError::Core(AxiomError::AssertionNotFound(*parent_id)));
+                        break;
+                    };
+                    if assertion.t_assert <= parent_ts {
+                        parent_err =
+                            Some(EngineError::Core(AxiomError::NonMonotonicAssertionTime {
+                                assertion: assertion.aid,
+                                child_time: assertion.t_assert,
+                                parent: *parent_id,
+                                parent_time: parent_ts,
+                            }));
+                        break;
+                    }
+                }
+                if let Some(err) = parent_err {
+                    tx_error = Some(err);
+                    break;
+                }
+
+                // Hybrid Causal Concurrency Control across committed + wave + tx state.
+                let mut pending_res: Option<Assertion> = None;
+                if assertion.op == AssertionOp::Assert {
+                    let key = self.slots.slot_key_for(assertion);
+                    if matches!(key, SlotKey::Keyed { .. }) {
+                        let mut competing = Vec::new();
+                        if let Some(cands) = self.index.slot.candidates_for(&key) {
+                            for &cand_id in cands {
+                                if assertion.supersedes.contains(&cand_id)
+                                    || tx_superseded.contains(&cand_id)
+                                    || prior_wave_sup.is_some_and(|s| s.contains(&cand_id))
+                                {
+                                    continue;
+                                }
+                                let Some(seq) = self.index.causal.seq_of(cand_id) else {
+                                    continue;
+                                };
+                                if !cache.closure.contains(seq) || cache.superseded.contains(seq) {
+                                    continue;
+                                }
+                                let existing = &self.assertions[&cand_id];
+                                if existing.op == AssertionOp::Assert
+                                    && intervals_conflict(
+                                        existing.t_valid,
+                                        assertion.t_valid,
+                                        valid_at,
+                                    )
+                                {
+                                    competing.push(cand_id);
+                                }
+                            }
+                        }
+                        for &cand_id in prior_wave_added {
+                            if assertion.supersedes.contains(&cand_id)
+                                || tx_superseded.contains(&cand_id)
+                                || prior_wave_sup.is_some_and(|s| s.contains(&cand_id))
+                            {
+                                continue;
+                            }
+                            let existing = &wave_assertions[&cand_id];
+                            if existing.op == AssertionOp::Assert
+                                && self.slots.slot_key_for(existing) == key
+                                && intervals_conflict(existing.t_valid, assertion.t_valid, valid_at)
+                            {
+                                competing.push(cand_id);
+                            }
+                        }
+                        for (&cand_id, existing) in &tx_staged_map {
+                            if assertion.supersedes.contains(&cand_id)
+                                || tx_superseded.contains(&cand_id)
+                            {
+                                continue;
+                            }
+                            if existing.op == AssertionOp::Assert
+                                && self.slots.slot_key_for(existing) == key
+                                && intervals_conflict(existing.t_valid, assertion.t_valid, valid_at)
+                            {
+                                competing.push(cand_id);
+                            }
+                        }
+
+                        if !competing.is_empty() {
+                            competing.sort();
+                            competing.dedup();
+                            let conflict = SlotConflict {
+                                kind: assertion.kind,
+                                target_assertions: competing.clone(),
+                                source_assertions: vec![assertion.aid],
+                            };
+                            match self.policies.resolve(policy_id, assertion.kind) {
+                                ResolutionPolicy::Strict => {
+                                    tx_error =
+                                        Some(EngineError::Core(AxiomError::StrictSlotConflict {
+                                            conflicts: vec![conflict],
+                                        }));
+                                    break;
+                                }
+                                ResolutionPolicy::Coexist => {
+                                    tx_coexisting.push(conflict);
+                                }
+                                ResolutionPolicy::LastWriteWins => {
+                                    let mut all_ids = competing;
+                                    all_ids.push(assertion.aid);
+                                    let lookup = |id: AssertionId| -> &Assertion {
+                                        if id == assertion.aid {
+                                            assertion
+                                        } else if let Some(a) = tx_staged_map.get(&id) {
+                                            a
+                                        } else if let Some(a) = wave_assertions.get(&id) {
+                                            a
+                                        } else {
+                                            &self.assertions[&id]
+                                        }
+                                    };
+                                    let winner_id = all_ids
+                                        .iter()
+                                        .copied()
+                                        .max_by_key(|&id| (lookup(id).t_assert, id))
+                                        .expect("non-empty conflict set");
+                                    let winner = lookup(winner_id);
+                                    let w_bindings = winner.bindings.clone();
+                                    let w_valid = winner.t_valid;
+                                    let mut res_hlc = tx_clock.tick(tx_clock.current().physical_ms);
+                                    for &pid in &all_ids {
+                                        let pts = lookup(pid).t_assert;
+                                        if res_hlc <= pts {
+                                            res_hlc = tx_clock.observe(pts, res_hlc.physical_ms);
+                                        }
+                                    }
+                                    let res_aid = AssertionId::for_merge_resolution(
+                                        item.parent_frame,
+                                        assertion.kind,
+                                        &all_ids,
+                                    );
+                                    pending_res = Some(Assertion {
+                                        aid: res_aid,
+                                        kind: assertion.kind,
+                                        op: AssertionOp::Assert,
+                                        bindings: w_bindings,
+                                        supersedes: all_ids.iter().copied().collect(),
+                                        causes: all_ids.into_iter().collect(),
+                                        t_valid: w_valid,
+                                        t_assert: res_hlc,
+                                        provenance: item.actor,
+                                    });
+                                }
+                                ResolutionPolicy::Lattice(op) => {
+                                    let mut all_ids = competing;
+                                    all_ids.push(assertion.aid);
+                                    let lookup = |id: AssertionId| -> &Assertion {
+                                        if id == assertion.aid {
+                                            assertion
+                                        } else if let Some(a) = tx_staged_map.get(&id) {
+                                            a
+                                        } else if let Some(a) = wave_assertions.get(&id) {
+                                            a
+                                        } else {
+                                            &self.assertions[&id]
+                                        }
+                                    };
+                                    match compute_lattice_with_lookup(
+                                        item.parent_frame,
+                                        &key,
+                                        &all_ids,
+                                        op,
+                                        item.actor,
+                                        lookup,
+                                        &mut tx_clock,
+                                    ) {
+                                        Ok(Some(res)) => pending_res = Some(res),
+                                        Ok(None) => tx_coexisting.push(conflict),
+                                        Err(err) => {
+                                            tx_error = Some(err);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                tx_clock.observe(assertion.t_assert, assertion.t_assert.physical_ms);
+                tx_superseded.extend(assertion.supersedes.iter().copied());
+                tx_staged_map.insert(assertion.aid, assertion.clone());
+                tx_all_batch.push(assertion.clone());
+                tx_committed_ids.push(assertion.aid);
+
+                if let Some(res) = pending_res {
+                    tx_superseded.extend(res.supersedes.iter().copied());
+                    tx_resolution_ids.push(res.aid);
+                    tx_staged_map.insert(res.aid, res.clone());
+                    tx_all_batch.push(res);
+                }
+            }
+
+            if let Some(err) = tx_error {
+                results[idx] = Some(Err(err));
+                continue;
+            }
+
+            match axiom_storage::encode_batch_wal_entry(item.parent_frame, &tx_all_batch) {
+                Ok(entry) => {
+                    wal_entries.push(entry);
+                    temp_clock = tx_clock;
+                    let added_vec = wave_frame_added.entry(item.parent_frame).or_default();
+                    for a in &tx_all_batch {
+                        added_vec.push(a.aid);
+                        wave_assertions.insert(a.aid, a.clone());
+                    }
+                    wave_frame_superseded
+                        .entry(item.parent_frame)
+                        .or_default()
+                        .extend(tx_superseded);
+                    accepted_indices.push(idx);
+                    accepted_batches.push((item.parent_frame, tx_all_batch));
+                    accepted_receipts.push(TxCommitReceipt {
+                        parent_frame: item.parent_frame,
+                        committed_assertions: tx_committed_ids,
+                        resolution_assertions: tx_resolution_ids,
+                        coexisting_conflicts: tx_coexisting,
+                    });
+                }
+                Err(err) => {
+                    results[idx] = Some(Err(EngineError::Storage(err)));
+                }
+            }
+        }
+
+        // Write-Before-Mutate: ONE WAL append + ONE fsync for the entire wave!
+        if !wal_entries.is_empty() {
+            if let Err(err) = self.storage.commit_wal_entries(wal_entries) {
+                let err_msg = err.to_string();
+                for idx in accepted_indices {
+                    results[idx] = Some(Err(EngineError::Storage(
+                        axiom_storage::StorageError::CorruptWal(err_msg.clone()),
+                    )));
+                }
+                return results
+                    .into_iter()
+                    .map(|r| r.expect("every wave item has a result"))
+                    .collect();
+            }
+
+            self.clock = temp_clock;
+            for ((parent_frame, batch), (idx, receipt)) in accepted_batches
+                .into_iter()
+                .zip(accepted_indices.into_iter().zip(accepted_receipts))
+            {
+                let mut added_ids = Vec::with_capacity(batch.len());
+                for assertion in &batch {
+                    self.index.insert(assertion, &self.slots);
+                    self.assertions.insert(assertion.aid, assertion.clone());
+                    self.unsealed_assertions.push(assertion.aid);
+                    added_ids.push(assertion.aid);
+                }
+                if let Some(frame) = self.frames.get_mut(&parent_frame) {
+                    frame.overlay.extend(added_ids);
+                }
+                if let Some(cache) = self.frame_caches.get_mut(&parent_frame) {
+                    for assertion in &batch {
+                        apply_assertion_to_cache(&self.index, cache, assertion);
+                    }
+                }
+                results[idx] = Some(Ok(receipt));
+            }
+
+            if let Err(seal_err) = self.maybe_auto_seal() {
+                // WAL commit already succeeded durably; auto-seal errors do not rollback committed txs.
+                let _ = seal_err;
+            }
+        }
+
+        results
+            .into_iter()
+            .map(|r| r.expect("every wave item has a result"))
+            .collect()
     }
 
     /// Durably persists a [`SlotKeySpec`] as a homoiconic meta-assertion in `Main`
@@ -2473,6 +2905,134 @@ impl<V: Vfs> AxiomEngine<V> {
             provenance: merger_provenance,
         }))
     }
+}
+
+fn compute_lattice_with_lookup<'a, F>(
+    target_id: FrameId,
+    slot_key: &SlotKey,
+    all_ids: &[AssertionId],
+    op: LatticeOp,
+    merger_provenance: Identity,
+    lookup: F,
+    clock: &mut HlcClock,
+) -> Result<Option<Assertion>, EngineError>
+where
+    F: Fn(AssertionId) -> &'a Assertion,
+{
+    let kind = slot_key.kind();
+    let slot_roles: BTreeSet<RoleId> = match slot_key {
+        SlotKey::Keyed { components, .. } => components.iter().map(|(r, _)| *r).collect(),
+        SlotKey::Unique { .. } => BTreeSet::new(),
+    };
+    if op == LatticeOp::UnionAtoms {
+        return Ok(None);
+    }
+
+    let first = lookup(all_ids[0]);
+    let mut merged_bindings = first.bindings.clone();
+    let mut differing_roles = Vec::new();
+    for role in first.bindings.keys() {
+        if slot_roles.contains(role) {
+            continue;
+        }
+        let all_equal = all_ids
+            .iter()
+            .all(|&id| lookup(id).bindings.get(role) == first.bindings.get(role));
+        if !all_equal {
+            differing_roles.push(*role);
+        }
+    }
+    let target_role = match differing_roles.as_slice() {
+        [] => match op {
+            LatticeOp::MaxInt | LatticeOp::MinInt => None,
+            LatticeOp::SumInt => {
+                let int_roles: Vec<RoleId> = first
+                    .bindings
+                    .iter()
+                    .filter(|(r, a)| {
+                        !slot_roles.contains(*r) && matches!(a, Atom::Lit(Literal::Int64(_)))
+                    })
+                    .map(|(r, _)| *r)
+                    .collect();
+                if int_roles.len() != 1 {
+                    return Err(EngineError::Core(AxiomError::InvalidLatticeMerge {
+                        kind,
+                        reason: format!(
+                            "SumInt requires exactly 1 non-slot Int64 role, found {}",
+                            int_roles.len()
+                        ),
+                    }));
+                }
+                Some(int_roles[0])
+            }
+            LatticeOp::UnionAtoms => unreachable!(),
+        },
+        [role] => Some(*role),
+        _ => {
+            return Err(EngineError::Core(AxiomError::InvalidLatticeMerge {
+                kind,
+                reason: format!(
+                    "expected at most 1 differing non-slot role, found {}",
+                    differing_roles.len()
+                ),
+            }));
+        }
+    };
+
+    if let Some(target_role) = target_role {
+        let mut values = Vec::with_capacity(all_ids.len());
+        for &id in all_ids {
+            match lookup(id).bindings.get(&target_role) {
+                Some(Atom::Lit(Literal::Int64(v))) => values.push(*v),
+                _ => {
+                    return Err(EngineError::Core(AxiomError::InvalidLatticeMerge {
+                        kind,
+                        reason: "lattice integer op requires Int64 bindings on conflicting role"
+                            .to_string(),
+                    }));
+                }
+            }
+        }
+        let merged_value = match op {
+            LatticeOp::MaxInt => *values.iter().max().expect("non-empty"),
+            LatticeOp::MinInt => *values.iter().min().expect("non-empty"),
+            LatticeOp::SumInt => values.into_iter().fold(0i64, i64::saturating_add),
+            LatticeOp::UnionAtoms => unreachable!(),
+        };
+        merged_bindings.insert(target_role, Atom::int64(merged_value));
+    }
+
+    let min_start = all_ids
+        .iter()
+        .map(|&id| lookup(id).t_valid.start())
+        .min()
+        .expect("non-empty");
+    let max_end = all_ids
+        .iter()
+        .map(|&id| lookup(id).t_valid.end())
+        .max()
+        .expect("non-empty");
+    let t_valid = ValidInterval::new(min_start, max_end)?;
+    let mut res_hlc = clock.tick(clock.current().physical_ms);
+    for &id in all_ids {
+        let pts = lookup(id).t_assert;
+        if res_hlc <= pts {
+            res_hlc = clock.observe(pts, res_hlc.physical_ms);
+        }
+    }
+    let res_aid = AssertionId::for_merge_resolution(target_id, kind, all_ids);
+
+    Ok(Some(Assertion {
+        aid: res_aid,
+        kind,
+        op: AssertionOp::Assert,
+        bindings: merged_bindings,
+        supersedes: all_ids.iter().copied().collect(),
+        causes: all_ids.iter().copied().collect(),
+        t_valid,
+        t_assert: res_hlc,
+        provenance: merger_provenance,
+    }))
 }
 
 fn introducing_layer(layer_caches: &[&FrameCache], seq: axiom_index::SeqId) -> usize {

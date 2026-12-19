@@ -1,0 +1,146 @@
+//! Transactions as Ephemeral Frames executing lock-free against an O(1) snapshot
+//! until coalesced commit via [`GroupCommitter`].
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axiom_core::{
+    Assertion, AssertionOp, Atom, AxiomError, DocumentProjection, FrameId, Identity, KindId, RoleId,
+};
+use axiom_engine::{EngineError, FrameTxSnapshot, TxCommitReceipt, TxWaveItem};
+use axiom_storage::Vfs;
+
+use crate::ebr::EpochGuard;
+use crate::group_commit::GroupCommitter;
+
+/// Ephemeral-frame transaction supporting lock-free staging, read-your-own-writes
+/// document projections, zero-I/O abort, and coalesced Hybrid Causal Concurrency commit.
+pub struct Transaction<V: Vfs + Send + Sync + 'static> {
+    snapshot: FrameTxSnapshot,
+    actor: Identity,
+    staged: Vec<Assertion>,
+    committer: Arc<GroupCommitter<V>>,
+    _guard: EpochGuard,
+}
+
+impl<V: Vfs + Send + Sync + 'static> Transaction<V> {
+    pub(crate) fn new(
+        snapshot: FrameTxSnapshot,
+        actor: Identity,
+        committer: Arc<GroupCommitter<V>>,
+        guard: EpochGuard,
+    ) -> Self {
+        Self {
+            snapshot,
+            actor,
+            staged: Vec::new(),
+            committer,
+            _guard: guard,
+        }
+    }
+
+    pub const fn parent_frame(&self) -> FrameId {
+        self.snapshot.parent_frame
+    }
+
+    pub fn staged_len(&self) -> usize {
+        self.staged.len()
+    }
+
+    /// Generates the next monotonic HLC timestamp relative to this transaction's clock.
+    pub fn next_timestamp(&mut self, wall_ms: u64) -> axiom_core::HlcTimestamp {
+        self.snapshot.clock_snapshot.tick(wall_ms)
+    }
+
+    /// Stages an immutable [`Assertion`] locally inside this ephemeral Frame (zero lock, zero I/O).
+    pub fn stage(&mut self, assertion: Assertion) -> Result<(), EngineError> {
+        assertion.validate_local()?;
+        if self.staged.iter().any(|a| a.aid == assertion.aid) {
+            return Err(EngineError::Core(AxiomError::DuplicateAssertion(
+                assertion.aid,
+            )));
+        }
+        self.snapshot
+            .clock_snapshot
+            .observe(assertion.t_assert, assertion.t_assert.physical_ms);
+        self.staged.push(assertion);
+        Ok(())
+    }
+
+    /// Read-your-own-writes document projection combining `base_projection` (from the
+    /// committed parent frame) with this transaction's uncommitted staged assertions.
+    pub fn project_document(
+        &self,
+        base_projection: &DocumentProjection,
+        entity: Identity,
+    ) -> DocumentProjection {
+        let mut fields: BTreeMap<(KindId, RoleId), Vec<Atom>> = base_projection.fields.clone();
+        let mut active_assertions: Vec<axiom_core::AssertionId> = base_projection
+            .active_assertions
+            .iter()
+            .copied()
+            .filter(|id| !self.staged.iter().any(|s| s.supersedes.contains(id)))
+            .collect();
+        let superseded_by_staged: std::collections::BTreeSet<_> = self
+            .staged
+            .iter()
+            .flat_map(|s| s.supersedes.iter().copied())
+            .collect();
+
+        if !superseded_by_staged.is_empty() {
+            // Rebuild base fields cleanly when a staged assertion supersedes a base claim.
+            let has_override = base_projection
+                .active_assertions
+                .iter()
+                .any(|id| superseded_by_staged.contains(id));
+            if has_override {
+                fields.clear();
+            }
+        }
+
+        let subject_role = self.snapshot.subject_role;
+        for assertion in &self.staged {
+            if assertion.op != AssertionOp::Assert
+                || superseded_by_staged.contains(&assertion.aid)
+                || !assertion.references_identity(entity)
+            {
+                continue;
+            }
+            active_assertions.push(assertion.aid);
+            for (role, atom) in &assertion.bindings {
+                if *role == subject_role && atom.as_ref_id() == Some(entity) {
+                    continue;
+                }
+                fields
+                    .entry((assertion.kind, *role))
+                    .or_default()
+                    .push(atom.clone());
+            }
+        }
+
+        DocumentProjection {
+            entity,
+            frame: self.snapshot.parent_frame,
+            fields,
+            active_assertions,
+        }
+    }
+
+    /// Aborts this ephemeral Frame in O(1) with zero WAL writes and zero lock acquisition.
+    pub fn abort(self) {
+        drop(self);
+    }
+
+    /// Submits this ephemeral Frame to the leader-follower [`GroupCommitter`] for
+    /// Hybrid Causal Concurrency validation and coalesced WAL persistence.
+    pub fn commit(self) -> Result<TxCommitReceipt, EngineError> {
+        let item = TxWaveItem {
+            parent_frame: self.snapshot.parent_frame,
+            actor: self.actor,
+            staged: self.staged,
+        };
+        let committer = self.committer;
+        drop(self._guard);
+        committer.submit(item)
+    }
+}
