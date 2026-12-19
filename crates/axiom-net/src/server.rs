@@ -1,0 +1,268 @@
+//! Multi-client TCP server exposing `ConcurrentAxiom<V>` over `AXNP` v1 with clean shutdown
+//! and per-stream server-side [`IncrementalView`] subscriptions.
+
+use std::collections::BTreeMap;
+use std::io::ErrorKind;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use axiom_concurrency::ConcurrentAxiom;
+use axiom_query::{IncrementalView, QueryEngine, QueryResult};
+use axiom_storage::Vfs;
+
+use crate::error::NetError;
+use crate::wire::{
+    ServerProfile, WireFrame, WireOp, decode_append_batch_payload, decode_frame_pair,
+    encode_view_delta, read_wire_frame, write_wire_frame,
+};
+
+/// Multi-threaded TCP server serving `AXNP` v1 clients against a [`ConcurrentAxiom`].
+pub struct AxiomServer<V: Vfs + Send + Sync + 'static> {
+    addr: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+    _phantom: std::marker::PhantomData<V>,
+}
+
+impl<V: Vfs + Send + Sync + 'static> AxiomServer<V> {
+    pub fn bind(bind_addr: &str, db: ConcurrentAxiom<V>) -> Result<Self, NetError> {
+        let listener = TcpListener::bind(bind_addr)?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&shutdown);
+        let views: Arc<Mutex<BTreeMap<u32, IncrementalView>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+
+        let accept_thread = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_flag.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _peer)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_nodelay(true);
+                        let db_c = db.clone();
+                        let views_c = Arc::clone(&views);
+                        let stop_c = Arc::clone(&stop_flag);
+                        workers.push(thread::spawn(move || {
+                            handle_connection(stream, db_c, views_c, stop_c);
+                        }));
+                    }
+                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        Ok(Self {
+            addr,
+            shutdown,
+            accept_thread: Some(accept_thread),
+            _phantom: std::marker::PhantomData,
+        })
+    }
+
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Signals clean shutdown and waits for the accept loop and active workers to exit.
+    pub fn shutdown(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl<V: Vfs + Send + Sync + 'static> Drop for AxiomServer<V> {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn handle_connection<V: Vfs + Send + Sync + 'static>(
+    mut stream: TcpStream,
+    db: ConcurrentAxiom<V>,
+    views: Arc<Mutex<BTreeMap<u32, IncrementalView>>>,
+    stop: Arc<AtomicBool>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    while !stop.load(Ordering::Acquire) {
+        let req = match read_wire_frame(&mut stream) {
+            Ok(f) => f,
+            Err(NetError::Io(ref e))
+                if e.kind() == ErrorKind::TimedOut || e.kind() == ErrorKind::WouldBlock =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        };
+        let resp = dispatch_frame(&db, &views, req);
+        if write_wire_frame(&mut stream, &resp).is_err() {
+            break;
+        }
+    }
+}
+
+fn dispatch_frame<V: Vfs + Send + Sync + 'static>(
+    db: &ConcurrentAxiom<V>,
+    views: &Mutex<BTreeMap<u32, IncrementalView>>,
+    req: WireFrame,
+) -> WireFrame {
+    let sid = req.stream_id;
+    let err_frame = |msg: String| WireFrame {
+        stream_id: sid,
+        op: WireOp::Err,
+        payload: msg.into_bytes(),
+    };
+
+    match req.op {
+        WireOp::Ping => WireFrame {
+            stream_id: sid,
+            op: WireOp::Pong,
+            payload: b"PONG".to_vec(),
+        },
+        WireOp::AppendBatch => match decode_append_batch_payload(&req.payload) {
+            Ok((fid, assertions)) => {
+                let res = db.write(|eng| eng.append_batch(fid, &assertions));
+                match res {
+                    Ok(()) => WireFrame {
+                        stream_id: sid,
+                        op: WireOp::Ok,
+                        payload: Vec::new(),
+                    },
+                    Err(e) => err_frame(e.to_string()),
+                }
+            }
+            Err(e) => err_frame(e.to_string()),
+        },
+        WireOp::ForkFrame => match decode_frame_pair(&req.payload) {
+            Ok((base, new_fid)) => match db.write(|eng| eng.fork(base, new_fid)) {
+                Ok(_) => WireFrame {
+                    stream_id: sid,
+                    op: WireOp::Ok,
+                    payload: Vec::new(),
+                },
+                Err(e) => err_frame(e.to_string()),
+            },
+            Err(e) => err_frame(e.to_string()),
+        },
+        WireOp::DiffFrames => match decode_frame_pair(&req.payload) {
+            Ok((left, right)) => match db.read(|eng| eng.diff(left, right)) {
+                Ok(diff) => WireFrame {
+                    stream_id: sid,
+                    op: WireOp::Ok,
+                    payload: format!(
+                        "added={} retracted={} superseded={} removed={}",
+                        diff.added.len(),
+                        diff.retracted.len(),
+                        diff.superseded.len(),
+                        diff.removed_from_right_view.len()
+                    )
+                    .into_bytes(),
+                },
+                Err(e) => err_frame(e.to_string()),
+            },
+            Err(e) => err_frame(e.to_string()),
+        },
+        WireOp::QueryAql => match String::from_utf8(req.payload) {
+            Ok(aql) => match db.read(|eng| QueryEngine::execute(eng, &aql)) {
+                Ok(res) => WireFrame {
+                    stream_id: sid,
+                    op: WireOp::Ok,
+                    payload: format_query_result(res).into_bytes(),
+                },
+                Err(e) => err_frame(e.to_string()),
+            },
+            Err(e) => err_frame(e.to_string()),
+        },
+        WireOp::SubscribeView => match String::from_utf8(req.payload) {
+            Ok(aql) => match db.read(|eng| IncrementalView::create(eng, &aql)) {
+                Ok(view) => {
+                    let initial_rows = view.rows().len() as u64;
+                    views.lock().expect("views lock").insert(sid, view);
+                    WireFrame {
+                        stream_id: sid,
+                        op: WireOp::Ok,
+                        payload: initial_rows.to_le_bytes().to_vec(),
+                    }
+                }
+                Err(e) => err_frame(e.to_string()),
+            },
+            Err(e) => err_frame(e.to_string()),
+        },
+        WireOp::PollViewDelta => {
+            let mut guard = views.lock().expect("views lock");
+            let Some(view) = guard.get_mut(&sid) else {
+                return err_frame(format!("no subscribed view for stream_id {sid}"));
+            };
+            match db.read(|eng| view.refresh(eng)) {
+                Ok(delta) => WireFrame {
+                    stream_id: sid,
+                    op: WireOp::ViewDeltaPush,
+                    payload: encode_view_delta(
+                        delta.inserted_rows.len() as u64,
+                        delta.deleted_rows.len() as u64,
+                        delta.delta_assertions_processed as u64,
+                    ),
+                },
+                Err(e) => err_frame(e.to_string()),
+            }
+        }
+        WireOp::Profile => {
+            let sub_count = views.lock().expect("views lock").len() as u64;
+            let profile = db.read(|eng| {
+                let ds = eng.dual_strata_stats();
+                ServerProfile {
+                    hot_active_assertions: ds.hot_active_assertions as u64,
+                    cold_historical_assertions: ds.cold_historical_assertions as u64,
+                    total_assertions: ds.total_assertions as u64,
+                    live_frames: ds.live_frames as u64,
+                    pinned_frames: ds.pinned_frames as u64,
+                    vector_count: eng.index().vector.len() as u64,
+                    segment_count: eng.segment_count() as u64,
+                    active_subscriptions: sub_count,
+                }
+            });
+            WireFrame {
+                stream_id: sid,
+                op: WireOp::Ok,
+                payload: profile.encode(),
+            }
+        }
+        other => err_frame(format!("unexpected client op {other:?}")),
+    }
+}
+
+fn format_query_result(res: QueryResult) -> String {
+    match res {
+        QueryResult::Rows { columns, rows } => {
+            let mut lines = vec![columns.join(" | ")];
+            for row in &rows {
+                let cells: Vec<String> = row.iter().map(|a| format!("{a:?}")).collect();
+                lines.push(cells.join(" | "));
+            }
+            lines.push(format!("({} row(s))", rows.len()));
+            lines.join("\n")
+        }
+        QueryResult::Diff(d) => format!(
+            "added={} retracted={} superseded={} removed={}",
+            d.added.len(),
+            d.retracted.len(),
+            d.superseded.len(),
+            d.removed_from_right_view.len()
+        ),
+        QueryResult::Assertions(a) => format!("{} assertion(s)", a.len()),
+        QueryResult::Timeline(t) => format!("{} timeline entry(s)", t.len()),
+        QueryResult::Explain(p) => p,
+    }
+}

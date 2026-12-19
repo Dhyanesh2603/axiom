@@ -1,0 +1,19 @@
+[package]
+name = "axiom-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Zero-dependency AXNP binary wire protocol, TCP server/client, and live IncrementalView subscriptions for Axiom."
+
+[dependencies]
+axiom-core = { path = "../axiom-core" }
+axiom-codec = { path = "../axiom-codec" }
+axiom-storage = { path = "../axiom-storage" }
+axiom-engine = { path = "../axiom-engine" }
+axiom-concurrency = { path = "../axiom-concurrency" }
+axiom-query = { path = "../axiom-query" }
+
+[lints]
+workspace = true
