@@ -956,37 +956,67 @@ impl MemoryFabric {
                 differing_roles.push(*role);
             }
         }
-        if differing_roles.len() != 1 {
-            return Err(AxiomError::InvalidLatticeMerge {
-                kind,
-                reason: format!(
-                    "expected exactly 1 differing non-slot role, found {}",
-                    differing_roles.len()
-                ),
-            });
-        }
-        let target_role = differing_roles[0];
-        let mut values = Vec::with_capacity(all_ids.len());
-        for id in all_ids {
-            match self.assertions[id].bindings.get(&target_role) {
-                Some(Atom::Lit(Literal::Int64(v))) => values.push(*v),
-                _ => {
-                    return Err(AxiomError::InvalidLatticeMerge {
-                        kind,
-                        reason: "lattice integer op requires Int64 bindings on conflicting role"
-                            .to_string(),
-                    });
+        let target_role = match differing_roles.as_slice() {
+            [] => match op {
+                LatticeOp::MaxInt | LatticeOp::MinInt => None,
+                LatticeOp::SumInt => {
+                    let int_roles: Vec<RoleId> = first
+                        .bindings
+                        .iter()
+                        .filter(|(r, a)| {
+                            !slot_roles.contains(*r) && matches!(a, Atom::Lit(Literal::Int64(_)))
+                        })
+                        .map(|(r, _)| *r)
+                        .collect();
+                    if int_roles.len() != 1 {
+                        return Err(AxiomError::InvalidLatticeMerge {
+                            kind,
+                            reason: format!(
+                                "SumInt requires exactly 1 non-slot Int64 role, found {}",
+                                int_roles.len()
+                            ),
+                        });
+                    }
+                    Some(int_roles[0])
+                }
+                LatticeOp::UnionAtoms => unreachable!(),
+            },
+            [role] => Some(*role),
+            _ => {
+                return Err(AxiomError::InvalidLatticeMerge {
+                    kind,
+                    reason: format!(
+                        "expected at most 1 differing non-slot role, found {}",
+                        differing_roles.len()
+                    ),
+                });
+            }
+        };
+
+        if let Some(target_role) = target_role {
+            let mut values = Vec::with_capacity(all_ids.len());
+            for id in all_ids {
+                match self.assertions[id].bindings.get(&target_role) {
+                    Some(Atom::Lit(Literal::Int64(v))) => values.push(*v),
+                    _ => {
+                        return Err(AxiomError::InvalidLatticeMerge {
+                            kind,
+                            reason:
+                                "lattice integer op requires Int64 bindings on conflicting role"
+                                    .to_string(),
+                        });
+                    }
                 }
             }
-        }
 
-        let merged_value = match op {
-            LatticeOp::MaxInt => *values.iter().max().expect("non-empty"),
-            LatticeOp::MinInt => *values.iter().min().expect("non-empty"),
-            LatticeOp::SumInt => values.into_iter().fold(0i64, i64::saturating_add),
-            LatticeOp::UnionAtoms => unreachable!(),
-        };
-        merged_bindings.insert(target_role, Atom::int64(merged_value));
+            let merged_value = match op {
+                LatticeOp::MaxInt => *values.iter().max().expect("non-empty"),
+                LatticeOp::MinInt => *values.iter().min().expect("non-empty"),
+                LatticeOp::SumInt => values.into_iter().fold(0i64, i64::saturating_add),
+                LatticeOp::UnionAtoms => unreachable!(),
+            };
+            merged_bindings.insert(target_role, Atom::int64(merged_value));
+        }
 
         let min_start = all_ids
             .iter()
