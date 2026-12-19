@@ -103,6 +103,7 @@ pub enum WalRecordKind {
     FrameMerge = 3,
     CheckpointMarker = 4,
     FrameDrop = 5,
+    FrameFork = 6,
 }
 
 impl WalRecordKind {
@@ -113,6 +114,7 @@ impl WalRecordKind {
             3 => Ok(Self::FrameMerge),
             4 => Ok(Self::CheckpointMarker),
             5 => Ok(Self::FrameDrop),
+            6 => Ok(Self::FrameFork),
             other => Err(CodecError::InvalidTag {
                 context: "wal_record_kind",
                 tag: other,

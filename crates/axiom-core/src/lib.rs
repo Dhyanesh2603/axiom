@@ -16,6 +16,7 @@ pub mod error;
 pub mod fabric;
 pub mod frame;
 pub mod id;
+pub mod meta;
 pub mod slot;
 pub mod time;
 
@@ -25,5 +26,11 @@ pub use error::{AxiomError, SlotConflict};
 pub use fabric::{DocumentProjection, FrameDiff, MemoryFabric, MergeReport, TimelineEntry};
 pub use frame::{CausalFrontier, Frame, LatticeOp, PolicyTable, ResolutionPolicy};
 pub use id::{AssertionId, FrameId, Identity, KindId, PolicyId, RoleId};
+pub use meta::{
+    MetaRecord, decode_resolution_policy, decode_slot_key_spec, encode_resolution_policy,
+    encode_slot_key_spec, is_meta_kind, meta_actor_system, meta_kind_frame_policy,
+    meta_kind_policy_def, meta_kind_policy_override, meta_kind_slot_schema, meta_role_frame_id,
+    meta_role_policy_id, meta_role_resolution, meta_role_slot_spec, meta_role_target_kind,
+};
 pub use slot::{SlotKey, SlotKeySpec, SlotSchemaRegistry};
 pub use time::{HlcClock, HlcTimestamp, ValidInterval};

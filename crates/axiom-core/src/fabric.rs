@@ -63,7 +63,6 @@ pub struct MemoryFabric {
     frames: BTreeMap<FrameId, Frame>,
     pub slots: SlotSchemaRegistry,
     pub policies: PolicyTable,
-    merge_nonce: u64,
 }
 
 impl Default for MemoryFabric {
@@ -97,7 +96,6 @@ impl MemoryFabric {
             frames,
             slots: SlotSchemaRegistry::default(),
             policies: PolicyTable::default(),
-            merge_nonce: 0,
         }
     }
 
@@ -544,7 +542,8 @@ impl MemoryFabric {
                     let winner_bindings = winner.bindings.clone();
                     let winner_valid = winner.t_valid;
                     let res_hlc = self.next_hlc_after(&all_ids, clock);
-                    let res_aid = self.next_merge_aid();
+                    let res_aid =
+                        AssertionId::for_merge_resolution(target_id, winner_kind, &all_ids);
                     let res = Assertion {
                         aid: res_aid,
                         kind: winner_kind,
@@ -565,6 +564,7 @@ impl MemoryFabric {
                         .copied()
                         .collect();
                     match self.compute_lattice_resolution(
+                        target_id,
                         &slot_key,
                         &all_ids,
                         op,
@@ -918,13 +918,9 @@ impl MemoryFabric {
         ts
     }
 
-    fn next_merge_aid(&mut self) -> AssertionId {
-        self.merge_nonce = self.merge_nonce.wrapping_add(1);
-        AssertionId::from_label(&format!("axiom:merge-resolution:{}", self.merge_nonce))
-    }
-
     fn compute_lattice_resolution(
         &mut self,
+        target_id: FrameId,
         slot_key: &SlotKey,
         all_ids: &[AssertionId],
         op: LatticeOp,
@@ -1030,7 +1026,7 @@ impl MemoryFabric {
             .expect("non-empty");
         let t_valid = ValidInterval::new(min_start, max_end)?;
         let res_hlc = self.next_hlc_after(all_ids, clock);
-        let res_aid = self.next_merge_aid();
+        let res_aid = AssertionId::for_merge_resolution(target_id, kind, all_ids);
 
         Ok(Some(Assertion {
             aid: res_aid,

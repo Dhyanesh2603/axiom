@@ -56,9 +56,29 @@ impl Default for SlotSchemaRegistry {
 
 impl SlotSchemaRegistry {
     pub fn new(subject_role: RoleId) -> Self {
+        let mut specs = BTreeMap::new();
+        specs.insert(
+            crate::meta::meta_kind_slot_schema(),
+            SlotKeySpec::roles([crate::meta::meta_role_target_kind()]),
+        );
+        specs.insert(
+            crate::meta::meta_kind_policy_def(),
+            SlotKeySpec::roles([crate::meta::meta_role_policy_id()]),
+        );
+        specs.insert(
+            crate::meta::meta_kind_policy_override(),
+            SlotKeySpec::roles([
+                crate::meta::meta_role_policy_id(),
+                crate::meta::meta_role_target_kind(),
+            ]),
+        );
+        specs.insert(
+            crate::meta::meta_kind_frame_policy(),
+            SlotKeySpec::roles([crate::meta::meta_role_frame_id()]),
+        );
         Self {
             subject_role,
-            specs: BTreeMap::new(),
+            specs,
         }
     }
 

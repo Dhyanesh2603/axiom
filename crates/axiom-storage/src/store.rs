@@ -4,7 +4,7 @@ use axiom_codec::{
     ByteReader, ByteWriter, CodecError, SymbolTable, WalRecordKind, decode_assertion_block,
     decode_symbol_table_block, encode_assertion_block, encode_symbol_table_block,
 };
-use axiom_core::{Assertion, AssertionId, FrameId, Identity};
+use axiom_core::{Assertion, AssertionId, FrameId, Identity, PolicyId};
 
 use crate::error::StorageError;
 use crate::manifest::{FrameDescriptor, Manifest, load_latest_manifest, write_manifest};
@@ -31,6 +31,27 @@ pub struct RecoveredMerge {
     pub resolution_assertions: Vec<Assertion>,
 }
 
+/// Decoded compact fork recovered from a `WalRecordKind::FrameFork` record (50–58 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveredFork {
+    pub lsn: u64,
+    pub fid: FrameId,
+    pub base: FrameId,
+    pub valid_at: Option<i64>,
+    pub policy: PolicyId,
+    pub read_only: bool,
+}
+
+/// Chronologically ordered WAL operation recovered during startup replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveredWalOp {
+    BatchCommit(RecoveredBatch),
+    FrameCreate(FrameDescriptor),
+    FrameFork(RecoveredFork),
+    FrameMerge(RecoveredMerge),
+    FrameDrop(FrameId),
+}
+
 /// Complete recovered state returned by [`StorageManager::open_or_create`].
 #[derive(Debug, Clone)]
 pub struct RecoveredStorage {
@@ -40,6 +61,7 @@ pub struct RecoveredStorage {
     pub replayed_frames: Vec<FrameDescriptor>,
     pub replayed_merges: Vec<RecoveredMerge>,
     pub replayed_drops: Vec<FrameId>,
+    pub replayed_ops: Vec<RecoveredWalOp>,
     pub wal_truncated_bytes: usize,
 }
 
@@ -98,6 +120,7 @@ impl<V: Vfs> StorageManager<V> {
         let mut replayed_frames = Vec::new();
         let mut replayed_merges = Vec::new();
         let mut replayed_drops = Vec::new();
+        let mut replayed_ops = Vec::new();
         for rec in wal_recovery.records {
             if rec.lsn <= manifest.checkpoint_lsn {
                 continue;
@@ -105,32 +128,42 @@ impl<V: Vfs> StorageManager<V> {
             match rec.kind {
                 WalRecordKind::BatchCommit => {
                     let (frame_id, assertions) = decode_batch_payload(&rec.payload)?;
-                    replayed_batches.push(RecoveredBatch {
+                    let batch = RecoveredBatch {
                         lsn: rec.lsn,
                         frame_id,
                         assertions,
-                    });
+                    };
+                    replayed_ops.push(RecoveredWalOp::BatchCommit(batch.clone()));
+                    replayed_batches.push(batch);
                 }
                 WalRecordKind::FrameCreate => {
                     let mut reader = ByteReader::new(&rec.payload);
                     let desc = FrameDescriptor::decode_from(&mut reader)?;
                     reader.finish_exact()?;
+                    replayed_ops.push(RecoveredWalOp::FrameCreate(desc.clone()));
                     replayed_frames.push(desc);
+                }
+                WalRecordKind::FrameFork => {
+                    let fork = decode_fork_payload(rec.lsn, &rec.payload)?;
+                    replayed_ops.push(RecoveredWalOp::FrameFork(fork));
                 }
                 WalRecordKind::FrameMerge => {
                     let (target_id, imported_ids, resolution_assertions) =
                         decode_merge_payload(&rec.payload)?;
-                    replayed_merges.push(RecoveredMerge {
+                    let merge = RecoveredMerge {
                         lsn: rec.lsn,
                         target_id,
                         imported_ids,
                         resolution_assertions,
-                    });
+                    };
+                    replayed_ops.push(RecoveredWalOp::FrameMerge(merge.clone()));
+                    replayed_merges.push(merge);
                 }
                 WalRecordKind::FrameDrop => {
                     let mut reader = ByteReader::new(&rec.payload);
                     let fid = FrameId::from_identity(reader.read_identity()?);
                     reader.finish_exact()?;
+                    replayed_ops.push(RecoveredWalOp::FrameDrop(fid));
                     replayed_drops.push(fid);
                 }
                 WalRecordKind::CheckpointMarker => {
@@ -146,6 +179,7 @@ impl<V: Vfs> StorageManager<V> {
             replayed_frames,
             replayed_merges,
             replayed_drops,
+            replayed_ops,
             wal_truncated_bytes: wal_recovery.truncated_bytes,
         };
         Ok((Self { vfs, manifest, wal }, recovered))
@@ -175,6 +209,27 @@ impl<V: Vfs> StorageManager<V> {
         frame.encode_into(&mut writer);
         self.wal
             .append_record(WalRecordKind::FrameCreate, writer.into_bytes())
+    }
+
+    /// Durably appends a compact `FrameFork` record (50–58 bytes instead of full tip lists).
+    pub fn commit_frame_fork(
+        &mut self,
+        fid: FrameId,
+        base: FrameId,
+        policy: PolicyId,
+        valid_at: Option<i64>,
+        read_only: bool,
+    ) -> Result<u64, StorageError> {
+        let (kind, payload) = encode_fork_wal_entry(fid, base, policy, valid_at, read_only);
+        self.wal.append_record(kind, payload)
+    }
+
+    /// Group-commits multiple pre-encoded WAL entries in a single append and `sync_file()`.
+    pub fn commit_wal_entries(
+        &mut self,
+        entries: Vec<(WalRecordKind, Vec<u8>)>,
+    ) -> Result<Vec<u64>, StorageError> {
+        self.wal.append_batch(entries)
     }
 
     /// Durably appends an atomic `FrameMerge` record capturing imported IDs and
@@ -273,6 +328,93 @@ impl<V: Vfs> StorageManager<V> {
     pub fn read_segment(&self, segment_id: u64) -> Result<LoadedSegment, StorageError> {
         read_segment(&self.vfs, segment_id)
     }
+}
+
+/// Encodes a `BatchCommit` WAL entry ready for [`StorageManager::commit_wal_entries`].
+pub fn encode_batch_wal_entry(
+    frame_id: FrameId,
+    assertions: &[Assertion],
+) -> Result<(WalRecordKind, Vec<u8>), StorageError> {
+    Ok((
+        WalRecordKind::BatchCommit,
+        encode_batch_payload(frame_id, assertions)?,
+    ))
+}
+
+/// Encodes a compact 50–58 byte `FrameFork` WAL entry ready for [`StorageManager::commit_wal_entries`].
+pub fn encode_fork_wal_entry(
+    fid: FrameId,
+    base: FrameId,
+    policy: PolicyId,
+    valid_at: Option<i64>,
+    read_only: bool,
+) -> (WalRecordKind, Vec<u8>) {
+    let mut out = ByteWriter::with_capacity(58);
+    out.write_identity(fid.as_identity());
+    out.write_identity(base.as_identity());
+    out.write_identity(policy.as_identity());
+    match valid_at {
+        Some(ts) => {
+            out.write_u8(1);
+            out.write_i64_le(ts);
+        }
+        None => out.write_u8(0),
+    }
+    out.write_u8(u8::from(read_only));
+    (WalRecordKind::FrameFork, out.into_bytes())
+}
+
+/// Encodes a `FrameMerge` WAL entry ready for [`StorageManager::commit_wal_entries`].
+pub fn encode_merge_wal_entry(
+    target_id: FrameId,
+    imported_ids: &[AssertionId],
+    resolution_assertions: &[Assertion],
+) -> Result<(WalRecordKind, Vec<u8>), StorageError> {
+    Ok((
+        WalRecordKind::FrameMerge,
+        encode_merge_payload(target_id, imported_ids, resolution_assertions)?,
+    ))
+}
+
+/// Encodes a `FrameDrop` WAL entry ready for [`StorageManager::commit_wal_entries`].
+pub fn encode_drop_wal_entry(fid: FrameId) -> (WalRecordKind, Vec<u8>) {
+    (WalRecordKind::FrameDrop, fid.to_le_bytes().to_vec())
+}
+
+fn decode_fork_payload(lsn: u64, payload: &[u8]) -> Result<RecoveredFork, CodecError> {
+    let mut reader = ByteReader::new(payload);
+    let fid = FrameId::from_identity(reader.read_identity()?);
+    let base = FrameId::from_identity(reader.read_identity()?);
+    let policy = PolicyId::from_identity(reader.read_identity()?);
+    let valid_at = match reader.read_u8()? {
+        0 => None,
+        1 => Some(reader.read_i64_le()?),
+        other => {
+            return Err(CodecError::InvalidTag {
+                context: "frame_fork_valid_at_opt",
+                tag: other,
+            });
+        }
+    };
+    let read_only = match reader.read_u8()? {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(CodecError::InvalidTag {
+                context: "frame_fork_read_only",
+                tag: other,
+            });
+        }
+    };
+    reader.finish_exact()?;
+    Ok(RecoveredFork {
+        lsn,
+        fid,
+        base,
+        valid_at,
+        policy,
+        read_only,
+    })
 }
 
 fn encode_batch_payload(

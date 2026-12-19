@@ -145,3 +145,40 @@ define_id_wrapper!(
     "Identifier of a composable `Frame` (reality boundary)."
 );
 define_id_wrapper!(PolicyId, "Identifier of a conflict-resolution policy.");
+
+impl AssertionId {
+    /// Derives a deterministic, content-addressed `AssertionId` for a merge or
+    /// conflict-resolution assertion from `(target, kind, sorted unique competing_aids)`.
+    ///
+    /// Guarantees identical resolution IDs across [`crate::MemoryFabric`] and durable engines
+    /// without relying on volatile nonces.
+    pub fn for_merge_resolution(
+        target: FrameId,
+        kind: KindId,
+        competing_aids: &[AssertionId],
+    ) -> Self {
+        const FNV_OFFSET_BASIS_128: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+        const FNV_PRIME_128: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+
+        let mut sorted: Vec<AssertionId> = competing_aids.to_vec();
+        sorted.sort();
+        sorted.dedup();
+
+        let mut hash = FNV_OFFSET_BASIS_128;
+        let feed = |h: &mut u128, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= b as u128;
+                *h = h.wrapping_mul(FNV_PRIME_128);
+            }
+        };
+
+        feed(&mut hash, b"axiom:merge:v3:");
+        feed(&mut hash, &target.to_le_bytes());
+        feed(&mut hash, &kind.to_le_bytes());
+        feed(&mut hash, &(sorted.len() as u64).to_le_bytes());
+        for aid in sorted {
+            feed(&mut hash, &aid.to_le_bytes());
+        }
+        Self::from_u128(hash)
+    }
+}

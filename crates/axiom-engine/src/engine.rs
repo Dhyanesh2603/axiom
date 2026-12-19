@@ -8,11 +8,11 @@ use axiom_cache::{BufferPool, PoolStats};
 use axiom_core::{
     Assertion, AssertionId, AssertionOp, Atom, AxiomError, CausalFrontier, DocumentProjection,
     Frame, FrameDiff, FrameId, HlcClock, HlcTimestamp, Identity, KindId, LatticeOp, Literal,
-    MergeReport, PolicyId, PolicyTable, ResolutionPolicy, RoleId, SlotConflict, SlotKey,
-    SlotKeySpec, SlotSchemaRegistry, TimelineEntry, ValidInterval,
+    MergeReport, MetaRecord, PolicyId, PolicyTable, ResolutionPolicy, RoleId, SlotConflict,
+    SlotKey, SlotKeySpec, SlotSchemaRegistry, TimelineEntry, ValidInterval, is_meta_kind,
 };
 use axiom_index::{CausalBitmap, MultiAxisIndex};
-use axiom_storage::{FrameDescriptor, OsVfs, StorageManager, Vfs};
+use axiom_storage::{FrameDescriptor, OsVfs, RecoveredWalOp, StorageManager, Vfs};
 
 use crate::config::EngineConfig;
 use crate::error::EngineError;
@@ -61,7 +61,6 @@ pub struct AxiomEngine<V: Vfs> {
     unsealed_assertions: Vec<AssertionId>,
     slots: SlotSchemaRegistry,
     policies: PolicyTable,
-    merge_nonce: u64,
 }
 
 impl AxiomEngine<OsVfs> {
@@ -85,8 +84,8 @@ impl<V: Vfs> AxiomEngine<V> {
         let mut unsealed_assertions = Vec::new();
         let mut max_ts: Option<HlcTimestamp> = None;
 
-        let slots = SlotSchemaRegistry::default();
-        let policies = PolicyTable::default();
+        let mut slots = SlotSchemaRegistry::default();
+        let mut policies = PolicyTable::default();
         let mut index = MultiAxisIndex::new();
 
         // 1. Load immutable sealed segments.
@@ -98,7 +97,7 @@ impl<V: Vfs> AxiomEngine<V> {
             }
         }
 
-        // 2. Restore manifest frames (or bootstrap Main frame on fresh DB).
+        // 2. Restore manifest frames (or bootstrap Main frame on fresh DB) and seed caches.
         for desc in recovered.manifest.frames {
             frames.insert(desc.fid, desc.into_frame());
         }
@@ -111,68 +110,155 @@ impl<V: Vfs> AxiomEngine<V> {
             policy: default_policy,
             read_only: false,
         });
-
-        // 3. Replay newly created frames before batches/merges target them.
-        for desc in recovered.replayed_frames {
-            frames.entry(desc.fid).or_insert_with(|| desc.into_frame());
+        let mut frame_caches = BTreeMap::new();
+        for (&fid, frame) in &frames {
+            frame_caches.insert(fid, build_frame_cache(&index, frame));
         }
 
-        // 4. Replay unsealed BatchCommit records.
-        for batch in recovered.replayed_batches {
-            let mut batch_ids = Vec::with_capacity(batch.assertions.len());
-            for assertion in batch.assertions {
-                max_ts = Some(max_ts.map_or(assertion.t_assert, |m| m.max(assertion.t_assert)));
-                let aid = assertion.aid;
-                if index.insert(&assertion, &slots) {
-                    assertions.insert(aid, assertion);
-                    unsealed_assertions.push(aid);
+        // 3. Replay WAL operations in strict chronological LSN order.
+        for op in recovered.replayed_ops {
+            match op {
+                RecoveredWalOp::FrameCreate(desc) => {
+                    let fid = desc.fid;
+                    let frame = desc.into_frame();
+                    let cache = build_frame_cache(&index, &frame);
+                    frames.entry(fid).or_insert(frame);
+                    frame_caches.entry(fid).or_insert(cache);
                 }
-                batch_ids.push(aid);
-            }
-            if let Some(frame) = frames.get_mut(&batch.frame_id) {
-                frame.overlay.extend(batch_ids);
-            } else {
-                return Err(EngineError::Core(AxiomError::FrameNotFound(batch.frame_id)));
-            }
-        }
-
-        // 5. Replay unsealed atomic FrameMerge records.
-        for merge in recovered.replayed_merges {
-            let mut res_ids = Vec::with_capacity(merge.resolution_assertions.len());
-            for assertion in merge.resolution_assertions {
-                max_ts = Some(max_ts.map_or(assertion.t_assert, |m| m.max(assertion.t_assert)));
-                let aid = assertion.aid;
-                if index.insert(&assertion, &slots) {
-                    assertions.insert(aid, assertion);
-                    unsealed_assertions.push(aid);
+                RecoveredWalOp::FrameFork(fork) => {
+                    let base_cache = frame_caches
+                        .get(&fork.base)
+                        .ok_or(AxiomError::FrameNotFound(fork.base))?
+                        .clone();
+                    let cut = CausalFrontier::from_tips(base_cache.frontier_tips.iter().copied());
+                    let frame = Frame {
+                        fid: fork.fid,
+                        base: Some(fork.base),
+                        cut,
+                        overlay: BTreeSet::new(),
+                        valid_at: fork.valid_at,
+                        policy: fork.policy,
+                        read_only: fork.read_only,
+                    };
+                    frames.entry(fork.fid).or_insert(frame);
+                    frame_caches.entry(fork.fid).or_insert(base_cache);
                 }
-                res_ids.push(aid);
-            }
-            if let Some(target) = frames.get_mut(&merge.target_id) {
-                target.overlay.extend(merge.imported_ids);
-                target.overlay.extend(res_ids);
-            } else {
-                return Err(EngineError::Core(AxiomError::FrameNotFound(
-                    merge.target_id,
-                )));
+                RecoveredWalOp::BatchCommit(batch) => {
+                    let mut batch_ids = Vec::with_capacity(batch.assertions.len());
+                    let mut added_assertions = Vec::with_capacity(batch.assertions.len());
+                    for assertion in batch.assertions {
+                        max_ts =
+                            Some(max_ts.map_or(assertion.t_assert, |m| m.max(assertion.t_assert)));
+                        let aid = assertion.aid;
+                        if index.insert(&assertion, &slots) {
+                            added_assertions.push(assertion.clone());
+                            assertions.insert(aid, assertion);
+                            unsealed_assertions.push(aid);
+                        }
+                        batch_ids.push(aid);
+                    }
+                    if let Some(frame) = frames.get_mut(&batch.frame_id) {
+                        frame.overlay.extend(batch_ids);
+                    } else {
+                        return Err(EngineError::Core(AxiomError::FrameNotFound(batch.frame_id)));
+                    }
+                    if let Some(cache) = frame_caches.get_mut(&batch.frame_id) {
+                        for assertion in &added_assertions {
+                            apply_assertion_to_cache(&index, cache, assertion);
+                        }
+                    }
+                }
+                RecoveredWalOp::FrameMerge(merge) => {
+                    let mut res_ids = Vec::with_capacity(merge.resolution_assertions.len());
+                    for assertion in merge.resolution_assertions {
+                        max_ts =
+                            Some(max_ts.map_or(assertion.t_assert, |m| m.max(assertion.t_assert)));
+                        let aid = assertion.aid;
+                        if index.insert(&assertion, &slots) {
+                            assertions.insert(aid, assertion);
+                            unsealed_assertions.push(aid);
+                        }
+                        res_ids.push(aid);
+                    }
+                    if let Some(target) = frames.get_mut(&merge.target_id) {
+                        target.overlay.extend(merge.imported_ids);
+                        target.overlay.extend(res_ids);
+                        let rebuilt = build_frame_cache(&index, target);
+                        frame_caches.insert(merge.target_id, rebuilt);
+                    } else {
+                        return Err(EngineError::Core(AxiomError::FrameNotFound(
+                            merge.target_id,
+                        )));
+                    }
+                }
+                RecoveredWalOp::FrameDrop(dropped_fid) => {
+                    if dropped_fid != main_frame
+                        && frames.get(&dropped_fid).is_some_and(|f| !f.read_only)
+                    {
+                        frames.remove(&dropped_fid);
+                        frame_caches.remove(&dropped_fid);
+                    }
+                }
             }
         }
 
-        // 6. Apply durable FrameDrop records (ephemeral branches removed before crash/restart).
-        for dropped_fid in recovered.replayed_drops {
-            if dropped_fid != main_frame && frames.get(&dropped_fid).is_some_and(|f| !f.read_only) {
-                frames.remove(&dropped_fid);
+        // 4. Hydrate active homoiconic meta-assertions stored in `Main`.
+        let mut hydrated_schema = false;
+        let mut frame_policies = Vec::new();
+        if let Some(main_cache) = frame_caches.get(&main_frame) {
+            let mut active_meta: Vec<&Assertion> = main_cache
+                .closure
+                .difference_iter(&main_cache.superseded)
+                .filter_map(|seq| {
+                    let aid = index.causal.aid_of(seq)?;
+                    let a = assertions.get(&aid)?;
+                    is_meta_kind(a.kind).then_some(a)
+                })
+                .collect();
+            active_meta.sort_by_key(|a| (a.t_assert, a.aid));
+            for assertion in active_meta {
+                if let Some(record) = MetaRecord::decode(assertion) {
+                    match record {
+                        MetaRecord::SlotSchema { kind, spec } => {
+                            slots.register(kind, spec);
+                            hydrated_schema = true;
+                        }
+                        MetaRecord::PolicyDef {
+                            policy,
+                            default_resolution,
+                        } => {
+                            policies.define(policy, default_resolution);
+                        }
+                        MetaRecord::PolicyOverride {
+                            policy,
+                            kind,
+                            resolution,
+                        } => {
+                            policies.set_kind_override(policy, kind, resolution);
+                        }
+                        MetaRecord::FramePolicy { frame, policy } => {
+                            frame_policies.push((frame, policy));
+                        }
+                    }
+                }
+            }
+        }
+        for (fid, policy) in frame_policies {
+            if let Some(frame) = frames.get_mut(&fid) {
+                frame.policy = policy;
+            }
+        }
+        if hydrated_schema {
+            index = MultiAxisIndex::rebuild_from_assertions(assertions.values(), &slots);
+            frame_caches.clear();
+            for (&fid, frame) in &frames {
+                frame_caches.insert(fid, build_frame_cache(&index, frame));
             }
         }
 
         let mut clock = HlcClock::new(config.node_id);
         if let Some(ts) = max_ts {
             clock.observe(ts, ts.physical_ms);
-        }
-
-        let mut frame_caches = BTreeMap::new();
-        for (&fid, frame) in &frames {
-            frame_caches.insert(fid, build_frame_cache(&index, frame));
         }
 
         Ok(Self {
@@ -189,7 +275,6 @@ impl<V: Vfs> AxiomEngine<V> {
             unsealed_assertions,
             slots,
             policies,
-            merge_nonce: 0,
         })
     }
 
@@ -353,6 +438,105 @@ impl<V: Vfs> AxiomEngine<V> {
             .ok_or(AxiomError::FrameNotFound(fid))?;
         frame.policy = policy;
         Ok(())
+    }
+
+    /// Durably persists a [`SlotKeySpec`] as a homoiconic meta-assertion in `Main`
+    /// (superseding any prior active meta-assertion for `kind`) and rebuilds indexes.
+    pub fn persist_slot_key(
+        &mut self,
+        kind: KindId,
+        spec: SlotKeySpec,
+    ) -> Result<AssertionId, EngineError> {
+        let aid = self.append_meta_record(MetaRecord::SlotSchema {
+            kind,
+            spec: spec.clone(),
+        })?;
+        self.register_slot_key(kind, spec);
+        Ok(aid)
+    }
+
+    /// Durably persists a default [`ResolutionPolicy`] for `policy_id` as a homoiconic
+    /// meta-assertion in `Main` (superseding any prior definition for `policy_id`).
+    pub fn persist_policy(
+        &mut self,
+        policy_id: PolicyId,
+        default_policy: ResolutionPolicy,
+    ) -> Result<AssertionId, EngineError> {
+        let aid = self.append_meta_record(MetaRecord::PolicyDef {
+            policy: policy_id,
+            default_resolution: default_policy,
+        })?;
+        self.define_policy(policy_id, default_policy);
+        Ok(aid)
+    }
+
+    /// Durably persists a per-`KindId` conflict-resolution override as a homoiconic
+    /// meta-assertion in `Main` (superseding any prior override for `(policy_id, kind)`).
+    pub fn persist_kind_policy(
+        &mut self,
+        policy_id: PolicyId,
+        kind: KindId,
+        resolution: ResolutionPolicy,
+    ) -> Result<AssertionId, EngineError> {
+        let aid = self.append_meta_record(MetaRecord::PolicyOverride {
+            policy: policy_id,
+            kind,
+            resolution,
+        })?;
+        self.set_kind_policy(policy_id, kind, resolution);
+        Ok(aid)
+    }
+
+    /// Durably persists a `Frame -> PolicyId` assignment as a homoiconic meta-assertion
+    /// in `Main` (superseding any prior assignment for `fid`).
+    pub fn persist_frame_policy(
+        &mut self,
+        fid: FrameId,
+        policy: PolicyId,
+    ) -> Result<AssertionId, EngineError> {
+        if !self.frames.contains_key(&fid) {
+            return Err(EngineError::Core(AxiomError::FrameNotFound(fid)));
+        }
+        let aid = self.append_meta_record(MetaRecord::FramePolicy { frame: fid, policy })?;
+        self.set_frame_policy(fid, policy)?;
+        Ok(aid)
+    }
+
+    fn append_meta_record(&mut self, record: MetaRecord) -> Result<AssertionId, EngineError> {
+        let provisional_ts = self.clock.tick(self.clock.current().physical_ms);
+        let provisional_aid = AssertionId::from_label(&format!(
+            "axiom:meta-tmp:{}:{}:{}",
+            provisional_ts.physical_ms, provisional_ts.logical, provisional_ts.node_id
+        ));
+        let provisional =
+            record
+                .clone()
+                .into_assertion(provisional_aid, provisional_ts, std::iter::empty())?;
+        let slot_key = self.slots.slot_key_for(&provisional);
+        let main_cache = &self.frame_caches[&self.main_frame];
+        let mut prior_active = Vec::new();
+        if let Some(cands) = self.index.slot.candidates_for(&slot_key) {
+            for &cand_id in cands {
+                if let Some(seq) = self.index.causal.seq_of(cand_id)
+                    && main_cache.closure.contains(seq)
+                    && !main_cache.superseded.contains(seq)
+                    && self.assertions[&cand_id].op == AssertionOp::Assert
+                {
+                    prior_active.push(cand_id);
+                }
+            }
+        }
+        let ts = self.next_hlc_after(&prior_active);
+        let aid = AssertionId::from_label(&format!(
+            "axiom:meta:{}:{}:{}:{}",
+            ts.physical_ms,
+            ts.logical,
+            ts.node_id,
+            self.assertions.len()
+        ));
+        let assertion = record.into_assertion(aid, ts, prior_active)?;
+        self.append(self.main_frame, assertion)?;
+        Ok(aid)
     }
 
     /// Durably appends a single immutable `Assertion` to `frame_id`.
@@ -541,11 +725,60 @@ impl<V: Vfs> AxiomEngine<V> {
             policy,
             read_only: false,
         };
-        let desc = FrameDescriptor::from_frame(&frame);
-        self.storage.commit_frame_create(&desc)?;
+        self.storage
+            .commit_frame_fork(new_fid, base_id, policy, valid_at, false)?;
         self.frames.insert(new_fid, frame);
         self.frame_caches.insert(new_fid, cloned_cache);
         Ok(new_fid)
+    }
+
+    /// **Batch Fork (`fork_batch`):** Creates multiple child frames from `base_id`
+    /// in one group-committed WAL append and one `sync_file()`.
+    pub fn fork_batch(
+        &mut self,
+        base_id: FrameId,
+        new_fids: &[FrameId],
+    ) -> Result<Vec<FrameId>, EngineError> {
+        if new_fids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut seen = BTreeSet::new();
+        for &fid in new_fids {
+            if self.frames.contains_key(&fid) || !seen.insert(fid) {
+                return Err(EngineError::Core(AxiomError::DuplicateFrame(fid)));
+            }
+        }
+        let base = self
+            .frames
+            .get(&base_id)
+            .ok_or(AxiomError::FrameNotFound(base_id))?;
+        let policy = base.policy;
+        let valid_at = base.valid_at;
+        let base_cache = self.frame_caches[&base_id].clone();
+        let cut = CausalFrontier::from_tips(base_cache.frontier_tips.iter().copied());
+
+        let entries = new_fids
+            .iter()
+            .map(|&fid| axiom_storage::encode_fork_wal_entry(fid, base_id, policy, valid_at, false))
+            .collect();
+        self.storage.commit_wal_entries(entries)?;
+
+        for &fid in new_fids {
+            self.frames.insert(
+                fid,
+                Frame {
+                    fid,
+                    base: Some(base_id),
+                    cut: cut.clone(),
+                    overlay: BTreeSet::new(),
+                    valid_at,
+                    policy,
+                    read_only: false,
+                },
+            );
+            self.frame_caches.insert(fid, base_cache.clone());
+        }
+        Ok(new_fids.to_vec())
     }
 
     /// **Pin (`pin(base, cut, valid_at)`):** Durably records a read-only historical frame.
@@ -564,7 +797,7 @@ impl<V: Vfs> AxiomEngine<V> {
             .get(&base_id)
             .ok_or(AxiomError::FrameNotFound(base_id))?
             .policy;
-        let (chosen_cut, cache) = match cut {
+        let (chosen_cut, cache, has_explicit_cut) = match cut {
             Some(c) => {
                 for aid in c.iter() {
                     if !self.index.causal.contains(*aid) {
@@ -581,12 +814,12 @@ impl<V: Vfs> AxiomEngine<V> {
                     read_only: true,
                 };
                 let cache = build_frame_cache(&self.index, &dummy);
-                (c, cache)
+                (c, cache, true)
             }
             None => {
                 let cloned = self.frame_caches[&base_id].clone();
                 let c = CausalFrontier::from_tips(cloned.frontier_tips.iter().copied());
-                (c, cloned)
+                (c, cloned, false)
             }
         };
 
@@ -599,8 +832,13 @@ impl<V: Vfs> AxiomEngine<V> {
             policy,
             read_only: true,
         };
-        let desc = FrameDescriptor::from_frame(&frame);
-        self.storage.commit_frame_create(&desc)?;
+        if has_explicit_cut {
+            let desc = FrameDescriptor::from_frame(&frame);
+            self.storage.commit_frame_create(&desc)?;
+        } else {
+            self.storage
+                .commit_frame_fork(pinned_fid, base_id, policy, valid_at, true)?;
+        }
         self.frames.insert(pinned_fid, frame);
         self.frame_caches.insert(pinned_fid, cache);
         Ok(pinned_fid)
@@ -916,7 +1154,7 @@ impl<V: Vfs> AxiomEngine<V> {
                     let w_bindings = winner.bindings.clone();
                     let w_valid = winner.t_valid;
                     let res_hlc = self.next_hlc_after(&all_ids);
-                    let res_aid = self.next_merge_aid(res_hlc);
+                    let res_aid = AssertionId::for_merge_resolution(target_id, w_kind, &all_ids);
                     pending_resolutions.push(Assertion {
                         aid: res_aid,
                         kind: w_kind,
@@ -936,6 +1174,7 @@ impl<V: Vfs> AxiomEngine<V> {
                         .copied()
                         .collect();
                     match self.compute_lattice_resolution(
+                        target_id,
                         &slot_key,
                         &all_ids,
                         op,
@@ -1364,16 +1603,9 @@ impl<V: Vfs> AxiomEngine<V> {
         ts
     }
 
-    fn next_merge_aid(&mut self, hlc: HlcTimestamp) -> AssertionId {
-        self.merge_nonce = self.merge_nonce.wrapping_add(1);
-        AssertionId::from_label(&format!(
-            "axiom:merge:{}:{}:{}:{}",
-            hlc.physical_ms, hlc.logical, hlc.node_id, self.merge_nonce
-        ))
-    }
-
     fn compute_lattice_resolution(
         &mut self,
+        target_id: FrameId,
         slot_key: &SlotKey,
         all_ids: &[AssertionId],
         op: LatticeOp,
@@ -1477,7 +1709,7 @@ impl<V: Vfs> AxiomEngine<V> {
             .expect("non-empty");
         let t_valid = ValidInterval::new(min_start, max_end)?;
         let res_hlc = self.next_hlc_after(all_ids);
-        let res_aid = self.next_merge_aid(res_hlc);
+        let res_aid = AssertionId::for_merge_resolution(target_id, kind, all_ids);
 
         Ok(Some(Assertion {
             aid: res_aid,
