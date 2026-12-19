@@ -1,9 +1,12 @@
-//! `axiom bench [--count <n>] [--mode mem|os]` — baseline v1 throughput & latency benchmarks.
+//! `axiom bench [--count <n>] [--mode mem|os]` — Axiom v3 throughput & latency benchmarks.
 
+use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use axiom_concurrency::ConcurrentAxiom;
 use axiom_core::{
-    Assertion, AssertionId, AssertionOp, Atom, FrameId, Identity, KindId, RoleId, SlotKeySpec,
+    Assertion, AssertionId, AssertionOp, Atom, FrameId, FrameStack, Identity, KindId, RoleId,
+    SlotKeySpec,
 };
 use axiom_engine::{AxiomEngine, EngineConfig};
 use axiom_storage::{MemVfs, OsVfs, Vfs, segment_filename};
@@ -176,7 +179,109 @@ fn run_bench_with_vfs<V: Vfs>(vfs: V, mode_name: &str, count: usize) -> Result<(
     let diff = engine.diff(main, last_fork).map_err(|e| e.to_string())?;
     let diff_elapsed = diff_start.elapsed();
 
-    println!("=== Axiom v1 Baseline Benchmarks ({mode_name}, count={count}) ===");
+    // 9. Multi-layer FrameStack document projection (3 layers: main ⊕ tenant ⊕ last_fork).
+    let tenant = FrameId::from_label("bench:tenant-overlay");
+    engine.fork(main, tenant).map_err(|e| e.to_string())?;
+    let ts_ten = engine.clock().tick(100_001);
+    let tenant_edit = Assertion::builder(
+        AssertionId::from_u128((next_id + 2) as u128),
+        k_attr,
+        AssertionOp::Assert,
+        ts_ten,
+        actor,
+    )
+    .bind(r_subject, Atom::reference(Identity::from_u128(2)))
+    .bind(r_value, Atom::utf8("tenant-val"))
+    .supersede(AssertionId::from_u128(2))
+    .build()
+    .map_err(|e| e.to_string())?;
+    engine
+        .append(tenant, tenant_edit)
+        .map_err(|e| e.to_string())?;
+    let stack = FrameStack::new(main).push(tenant).push(last_fork);
+    let stack_probes = 500usize;
+    let stack_start = Instant::now();
+    for i in 0..stack_probes {
+        let target = Identity::from_u128(((i % single_count) + 1) as u128);
+        let _ = engine
+            .project_stack_document(&stack, target, None)
+            .map_err(|e| e.to_string())?;
+    }
+    let stack_elapsed = stack_start.elapsed();
+
+    // 10. Single-thread ephemeral-frame Transaction commits (200 txs).
+    let tx_db = ConcurrentAxiom::open(
+        MemVfs::new(),
+        EngineConfig::new(Identity::from_label("db:axiom-v3-tx-bench")),
+    )
+    .map_err(|e| e.to_string())?;
+    let tx_main = tx_db.main_frame();
+    let tx_count = 200usize;
+    let tx_start = Instant::now();
+    for i in 0..tx_count {
+        let mut tx = tx_db.begin_tx(tx_main, actor).map_err(|e| e.to_string())?;
+        let ts = tx.next_timestamp(10_000 + i as u64);
+        let a = Assertion::builder(
+            AssertionId::from_u128(100_000 + i as u128),
+            k_attr,
+            AssertionOp::Assert,
+            ts,
+            actor,
+        )
+        .bind(
+            r_subject,
+            Atom::reference(Identity::from_u128(100_000 + i as u128)),
+        )
+        .bind(r_value, Atom::utf8("tx-val"))
+        .build()
+        .map_err(|e| e.to_string())?;
+        tx.stage(a).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+    let tx_elapsed = tx_start.elapsed();
+
+    // 11. Multi-threaded leader-follower group-commit wave (4 threads x 50 txs = 200 txs).
+    let mt_db = ConcurrentAxiom::open(
+        MemVfs::new(),
+        EngineConfig::new(Identity::from_label("db:axiom-v3-mt-bench")),
+    )
+    .map_err(|e| e.to_string())?;
+    let mt_main = mt_db.main_frame();
+    let threads = 4usize;
+    let per_thread = 50usize;
+    let mt_start = Instant::now();
+    let mut handles = Vec::with_capacity(threads);
+    for t in 0..threads {
+        let hdb = mt_db.clone();
+        handles.push(thread::spawn(move || -> Result<(), String> {
+            for j in 0..per_thread {
+                let mut tx = hdb.begin_tx(mt_main, actor).map_err(|e| e.to_string())?;
+                let id_num = (200_000 + t * 1_000 + j) as u128;
+                let ts = tx.next_timestamp(20_000 + (t as u64) * 100 + j as u64);
+                let a = Assertion::builder(
+                    AssertionId::from_u128(id_num),
+                    k_attr,
+                    AssertionOp::Assert,
+                    ts,
+                    actor,
+                )
+                .bind(r_subject, Atom::reference(Identity::from_u128(id_num)))
+                .bind(r_value, Atom::utf8("mt-val"))
+                .build()
+                .map_err(|e| e.to_string())?;
+                tx.stage(a).map_err(|e| e.to_string())?;
+                tx.commit().map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }));
+    }
+    for h in handles {
+        h.join().map_err(|_| "bench thread panicked".to_owned())??;
+    }
+    let mt_elapsed = mt_start.elapsed();
+    let mt_stats = mt_db.group_commit_stats();
+
+    println!("=== Axiom v3 Benchmarks ({mode_name}, count={count}) ===");
     println!(
         "  append (single)    : {:>6} ops in {:>8.2} ms ({:>10.0} ops/s, {:>8.1} us/op)",
         single_count,
@@ -205,7 +310,7 @@ fn run_bench_with_vfs<V: Vfs>(vfs: V, mode_name: &str, count: usize) -> Result<(
         total_assertions as f64 / reopen_elapsed.as_secs_f64().max(1e-9)
     );
     println!(
-        "  fork (O(1) branch) : {:>6} ops in {:>8.2} ms ({:>10.0} ops/s, {:>8.1} us/op)",
+        "  fork (WAL-light)   : {:>6} ops in {:>8.2} ms ({:>10.0} ops/s, {:>8.1} us/op)",
         fork_count,
         fork_elapsed.as_secs_f64() * 1000.0,
         fork_count as f64 / fork_elapsed.as_secs_f64().max(1e-9),
@@ -230,6 +335,29 @@ fn run_bench_with_vfs<V: Vfs>(vfs: V, mode_name: &str, count: usize) -> Result<(
         diff.added.len(),
         diff.superseded.len(),
         diff_elapsed.as_secs_f64() * 1_000_000.0
+    );
+    println!(
+        "  overlay_stack (3L) : {:>6} ops in {:>8.2} ms ({:>10.0} ops/s, {:>8.1} us/op)",
+        stack_probes,
+        stack_elapsed.as_secs_f64() * 1000.0,
+        stack_probes as f64 / stack_elapsed.as_secs_f64().max(1e-9),
+        stack_elapsed.as_secs_f64() * 1_000_000.0 / stack_probes as f64
+    );
+    println!(
+        "  tx_commit (1T Mem) : {:>6} txs in {:>8.2} ms ({:>10.0} tx/s, {:>8.1} us/tx)",
+        tx_count,
+        tx_elapsed.as_secs_f64() * 1000.0,
+        tx_count as f64 / tx_elapsed.as_secs_f64().max(1e-9),
+        tx_elapsed.as_secs_f64() * 1_000_000.0 / tx_count as f64
+    );
+    println!(
+        "  concurrent_tx (4T) : {:>6} txs in {:>8.2} ms ({:>10.0} tx/s, waves={}, fsyncs={}, max_wave={})",
+        mt_stats.total_committed_txs,
+        mt_elapsed.as_secs_f64() * 1000.0,
+        mt_stats.total_committed_txs as f64 / mt_elapsed.as_secs_f64().max(1e-9),
+        mt_stats.total_waves,
+        mt_stats.total_fsyncs,
+        mt_stats.max_wave_size
     );
     let strata = engine.dual_strata_stats();
     println!(

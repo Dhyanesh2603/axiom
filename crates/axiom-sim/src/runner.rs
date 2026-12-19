@@ -365,6 +365,12 @@ pub fn run_simulation(config: SimConfig) -> Result<SimStats, String> {
                         .into_iter()
                         .zip(e_rep.resolution_assertions)
                     {
+                        if o_id != e_id {
+                            return Err(format!(
+                                "seed {} step {step}: content-addressed merge ID mismatch engine={e_id} oracle={o_id}",
+                                config.seed
+                            ));
+                        }
                         o_to_e_aid.insert(o_id, e_id);
                     }
                     stats.merges_ok += 1;

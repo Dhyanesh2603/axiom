@@ -18,7 +18,7 @@ fn cli_bench_mem_succeeds() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("Axiom v1 Baseline Benchmarks (MemVfs, count=200)"));
+    assert!(stdout.contains("Axiom v3 Benchmarks (MemVfs, count=200)"));
     assert!(stdout.contains("seal_segment"));
 }
 
