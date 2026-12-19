@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use axiom_cache::{BufferPool, PoolStats};
 use axiom_core::{
     Assertion, AssertionId, AssertionOp, Atom, AxiomError, CausalFrontier, DocumentProjection,
     Frame, FrameDiff, FrameId, HlcClock, HlcTimestamp, Identity, KindId, LatticeOp, Literal,
@@ -24,11 +25,31 @@ struct FrameCache {
     frontier_tips: BTreeSet<AssertionId>,
 }
 
+/// Dual-strata storage summary separating hot active frontier state from cold history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DualStrataStats {
+    pub hot_active_assertions: usize,
+    pub cold_historical_assertions: usize,
+    pub total_assertions: usize,
+    pub live_frames: usize,
+    pub pinned_frames: usize,
+}
+
+/// Summary returned by Axiom 10 ephemeral-frame garbage collection ([`AxiomEngine::gc_compact`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GcReport {
+    pub reclaimed_assertions: usize,
+    pub retained_assertions: usize,
+    pub removed_segments: usize,
+    pub new_segment_id: Option<u64>,
+}
+
 /// Durable, crash-safe embedded Causal Hyper-Fabric storage engine.
 #[derive(Debug)]
 pub struct AxiomEngine<V: Vfs> {
     config: EngineConfig,
     storage: StorageManager<V>,
+    buffer_pool: BufferPool<V>,
     main_frame: FrameId,
     default_policy: PolicyId,
     clock: HlcClock,
@@ -56,7 +77,8 @@ impl<V: Vfs> AxiomEngine<V> {
     pub fn open(vfs: V, config: EngineConfig) -> Result<Self, EngineError> {
         let main_frame = FrameId::from_label("frame:main");
         let default_policy = PolicyId::from_label("policy:default");
-        let (storage, recovered) = StorageManager::open_or_create(vfs, config.db_id)?;
+        let (storage, recovered) = StorageManager::open_or_create(vfs.clone(), config.db_id)?;
+        let buffer_pool = BufferPool::new(vfs, config.cache_budget_bytes);
 
         let mut assertions = BTreeMap::new();
         let mut frames = BTreeMap::new();
@@ -136,6 +158,13 @@ impl<V: Vfs> AxiomEngine<V> {
             }
         }
 
+        // 6. Apply durable FrameDrop records (ephemeral branches removed before crash/restart).
+        for dropped_fid in recovered.replayed_drops {
+            if dropped_fid != main_frame && frames.get(&dropped_fid).is_some_and(|f| !f.read_only) {
+                frames.remove(&dropped_fid);
+            }
+        }
+
         let mut clock = HlcClock::new(config.node_id);
         if let Some(ts) = max_ts {
             clock.observe(ts, ts.physical_ms);
@@ -149,6 +178,7 @@ impl<V: Vfs> AxiomEngine<V> {
         Ok(Self {
             config,
             storage,
+            buffer_pool,
             main_frame,
             default_policy,
             clock,
@@ -197,6 +227,103 @@ impl<V: Vfs> AxiomEngine<V> {
 
     pub fn unsealed_count(&self) -> usize {
         self.unsealed_assertions.len()
+    }
+
+    pub fn cache_stats(&self) -> PoolStats {
+        self.buffer_pool.stats()
+    }
+
+    /// Returns a dual-strata snapshot separating hot active frontier state from cold history.
+    pub fn dual_strata_stats(&self) -> DualStrataStats {
+        let mut hot = CausalBitmap::new();
+        let mut pinned_frames = 0usize;
+        for (&fid, frame) in &self.frames {
+            if frame.read_only {
+                pinned_frames += 1;
+            }
+            let cache = &self.frame_caches[&fid];
+            for seq in cache.closure.difference_iter(&cache.superseded) {
+                if let Some(aid) = self.index.causal.aid_of(seq)
+                    && self.assertions[&aid].op == AssertionOp::Assert
+                {
+                    hot.insert(seq);
+                }
+            }
+        }
+        let hot_active_assertions = hot.len();
+        let total_assertions = self.assertions.len();
+        DualStrataStats {
+            hot_active_assertions,
+            cold_historical_assertions: total_assertions.saturating_sub(hot_active_assertions),
+            total_assertions,
+            live_frames: self.frames.len(),
+            pinned_frames,
+        }
+    }
+
+    /// Durably drops an ephemeral writable frame (rejecting `Main` and `read_only` pinned frames).
+    /// Unreachable assertions exclusively owned by this frame can then be reclaimed by [`Self::gc_compact`].
+    pub fn drop_frame(&mut self, fid: FrameId) -> Result<(), EngineError> {
+        let frame = self
+            .frames
+            .get(&fid)
+            .ok_or(AxiomError::FrameNotFound(fid))?;
+        if fid == self.main_frame || frame.read_only {
+            return Err(EngineError::Core(AxiomError::ReadOnlyPinnedFrame(fid)));
+        }
+        self.storage.commit_frame_drop(fid)?;
+        self.frames.remove(&fid);
+        self.frame_caches.remove(&fid);
+        Ok(())
+    }
+
+    /// **Axiom 10 Ephemeral-Frame GC & Compaction:** Retains strictly every assertion reachable
+    /// from *any* live or pinned frame, reclaims unreachable assertions from dropped ephemeral
+    /// frames, atomically compacts retained data into a single `.axseg` v2 Archetype segment,
+    /// invalidates obsolete `BufferPool` entries, and rebuilds indexes/bitmaps cleanly.
+    pub fn gc_compact(&mut self) -> Result<GcReport, EngineError> {
+        let mut live_bitmap = CausalBitmap::new();
+        for cache in self.frame_caches.values() {
+            live_bitmap.union_with(&cache.closure);
+        }
+
+        let mut retained = Vec::with_capacity(live_bitmap.len());
+        let mut retained_map = BTreeMap::new();
+        for seq in live_bitmap.iter() {
+            if let Some(aid) = self.index.causal.aid_of(seq)
+                && let Some(assertion) = self.assertions.get(&aid)
+            {
+                retained.push(assertion.clone());
+                retained_map.insert(aid, assertion.clone());
+            }
+        }
+
+        let total_before = self.assertions.len();
+        let retained_assertions = retained.len();
+        let reclaimed_assertions = total_before.saturating_sub(retained_assertions);
+
+        let frame_descs: Vec<FrameDescriptor> = self
+            .frames
+            .values()
+            .map(FrameDescriptor::from_frame)
+            .collect();
+        let (new_segment_id, old_segments) =
+            self.storage.replace_segments(&retained, frame_descs)?;
+        for &old_id in &old_segments {
+            self.buffer_pool.invalidate_segment(old_id);
+        }
+
+        self.assertions = retained_map;
+        self.unsealed_assertions.clear();
+        self.index = MultiAxisIndex::rebuild_from_assertions(self.assertions.values(), &self.slots);
+        self.rebuild_all_frame_caches();
+
+        Ok(GcReport {
+            reclaimed_assertions,
+            retained_assertions,
+            removed_segments: old_segments.len(),
+            new_segment_id,
+        })
     }
 
     /// Registers a declarative [`SlotKeySpec`] for `kind` and rebuilds indexes/caches.

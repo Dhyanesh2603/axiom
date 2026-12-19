@@ -1,6 +1,6 @@
 //! `axiom inspect <dir>` — dumps manifest, segments, and WAL metadata.
 
-use axiom_storage::{OsVfs, WAL_FILENAME, Wal, load_latest_manifest, read_segment};
+use axiom_storage::{OsVfs, Vfs, WAL_FILENAME, Wal, load_latest_manifest, read_segment};
 
 pub fn run_inspect(dir: &str) -> Result<(), String> {
     let vfs = OsVfs::open(dir).map_err(|e| format!("failed to open '{dir}': {e}"))?;
@@ -22,12 +22,25 @@ pub fn run_inspect(dir: &str) -> Result<(), String> {
     for &seg_id in &manifest.segments {
         let seg =
             read_segment(&vfs, seg_id).map_err(|e| format!("segment {seg_id} invalid: {e}"))?;
+        let raw_len = vfs
+            .read_all(&axiom_storage::segment_filename(seg_id))
+            .map(|b| b.len())
+            .unwrap_or(0);
+        let bpa = if seg.footer.assertion_count > 0 {
+            raw_len as f64 / seg.footer.assertion_count as f64
+        } else {
+            0.0
+        };
         println!(
-            "  [seg {:016}] assertions={} blocks={} symbols={} hlc={}..{}",
+            "  [seg {:016}] v{} assertions={} blocks={} (archetypes={}) symbols={} bytes={} ({:.1} B/a) hlc={}..{}",
             seg.header.segment_id,
+            seg.header.format_version,
             seg.footer.assertion_count,
             seg.footer.block_count,
+            seg.archetype_block_count(),
             seg.symbols.len(),
+            raw_len,
+            bpa,
             seg.header.min_hlc,
             seg.header.max_hlc,
         );

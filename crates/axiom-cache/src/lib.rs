@@ -5,5 +5,5 @@ pub mod pool;
 pub mod s3fifo;
 
 pub use arena::ScratchArena;
-pub use pool::{BlockKey, BufferPool, PoolStats};
+pub use pool::{BlockKey, BufferPool, DEFAULT_CACHE_BUDGET_BYTES, PoolStats};
 pub use s3fifo::{CacheStats, S3FifoCache};

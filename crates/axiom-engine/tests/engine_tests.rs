@@ -589,3 +589,124 @@ fn oracle_equivalence_against_memory_fabric() {
     assert!(engine.verify_all_axioms().is_ok());
     assert!(oracle.verify_all_axioms().is_ok());
 }
+
+#[test]
+fn ephemeral_frame_gc_reclaims_dead_branches_and_preserves_pinned_lineage() {
+    let vfs = MemVfs::new();
+    let config = EngineConfig::new(id("db:gc-axiom10")).with_cache_budget_bytes(1024 * 1024);
+    let actor = id("actor:gc");
+    let k_val = kind("gc:val");
+    let r_subject = role("subject");
+    let r_value = role("value");
+    let e_main = id("Main#1");
+    let e_pin = id("Pin#1");
+
+    let f_ephemeral = FrameId::from_label("frame:ephemeral");
+    let f_pinned = FrameId::from_label("frame:pinned");
+    let main;
+
+    {
+        let mut engine = AxiomEngine::open(vfs.clone(), config.clone()).unwrap();
+        main = engine.main_frame();
+
+        // Base assertion on Main (survives forever).
+        let t1 = engine.clock().tick(10);
+        let a1 = Assertion::builder(aid("m1"), k_val, AssertionOp::Assert, t1, actor)
+            .bind(r_subject, Atom::reference(e_main))
+            .bind(r_value, Atom::utf8("keep-v1"))
+            .build()
+            .unwrap();
+        engine.append(main, a1).unwrap();
+
+        // Fork ephemeral branch and write 10 assertions unique to it.
+        engine.fork(main, f_ephemeral).unwrap();
+        for i in 0..10u128 {
+            let t = engine.clock().tick(20 + i as u64);
+            let a = Assertion::builder(
+                AssertionId::from_u128(1000 + i),
+                k_val,
+                AssertionOp::Assert,
+                t,
+                actor,
+            )
+            .bind(r_subject, Atom::reference(Identity::from_u128(2000 + i)))
+            .bind(r_value, Atom::utf8(format!("discard-{i}")))
+            .build()
+            .unwrap();
+            engine.append(f_ephemeral, a).unwrap();
+        }
+
+        // Write a value on Main, pin it, then supersede it on Main.
+        let t_pin = engine.clock().tick(50);
+        let p1 = Assertion::builder(aid("p1"), k_val, AssertionOp::Assert, t_pin, actor)
+            .bind(r_subject, Atom::reference(e_pin))
+            .bind(r_value, Atom::utf8("historical-pinned"))
+            .build()
+            .unwrap();
+        engine.append(main, p1).unwrap();
+        engine.pin(main, f_pinned, None, None).unwrap();
+
+        let t_pin2 = engine.clock().tick(51);
+        let p2 = Assertion::builder(aid("p2"), k_val, AssertionOp::Assert, t_pin2, actor)
+            .bind(r_subject, Atom::reference(e_pin))
+            .bind(r_value, Atom::utf8("current-main"))
+            .supersede(aid("p1"))
+            .build()
+            .unwrap();
+        engine.append(main, p2).unwrap();
+
+        engine.seal_segment().unwrap();
+
+        // Main and pinned frames cannot be dropped.
+        assert!(matches!(
+            engine.drop_frame(main),
+            Err(EngineError::Core(AxiomError::ReadOnlyPinnedFrame(_)))
+        ));
+        assert!(matches!(
+            engine.drop_frame(f_pinned),
+            Err(EngineError::Core(AxiomError::ReadOnlyPinnedFrame(_)))
+        ));
+
+        // Drop ephemeral branch and run Axiom 10 GC compaction.
+        engine.drop_frame(f_ephemeral).unwrap();
+        let report = engine.gc_compact().unwrap();
+        assert_eq!(report.reclaimed_assertions, 10);
+        assert_eq!(report.retained_assertions, 3); // m1, p1 (pinned!), p2
+        assert_eq!(report.removed_segments, 1);
+        assert!(report.new_segment_id.is_some());
+
+        let strata = engine.dual_strata_stats();
+        assert_eq!(strata.total_assertions, 3);
+        assert_eq!(strata.live_frames, 2);
+        assert_eq!(strata.pinned_frames, 1);
+        assert!(engine.cache_stats().budget_bytes == 1024 * 1024);
+    }
+
+    // Reopen after GC: dropped frame stays gone, Main & pinned historical lineage intact!
+    let reopened = AxiomEngine::open(vfs, config).unwrap();
+    assert!(reopened.get_frame(f_ephemeral).is_none());
+    assert_eq!(
+        reopened
+            .project_document(f_pinned, e_pin)
+            .unwrap()
+            .fields
+            .get(&(k_val, r_value))
+            .unwrap(),
+        &vec![Atom::utf8("historical-pinned")]
+    );
+    assert_eq!(
+        reopened
+            .project_document(main, e_pin)
+            .unwrap()
+            .fields
+            .get(&(k_val, r_value))
+            .unwrap(),
+        &vec![Atom::utf8("current-main")]
+    );
+    assert!(
+        reopened
+            .get_assertion(AssertionId::from_u128(1000))
+            .is_none()
+    );
+    assert!(reopened.verify_all_axioms().is_ok());
+}

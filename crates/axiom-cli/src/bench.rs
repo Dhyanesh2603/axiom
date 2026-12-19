@@ -231,6 +231,15 @@ fn run_bench_with_vfs<V: Vfs>(vfs: V, mode_name: &str, count: usize) -> Result<(
         diff.superseded.len(),
         diff_elapsed.as_secs_f64() * 1_000_000.0
     );
+    let strata = engine.dual_strata_stats();
+    println!(
+        "  dual_strata        : hot={} cold={} total={} live_frames={} pinned={}",
+        strata.hot_active_assertions,
+        strata.cold_historical_assertions,
+        strata.total_assertions,
+        strata.live_frames,
+        strata.pinned_frames
+    );
 
     Ok(())
 }
