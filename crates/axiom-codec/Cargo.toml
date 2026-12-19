@@ -1,0 +1,17 @@
+[package]
+name = "axiom-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Canonical zero-copy binary format, CRC32C checksums, LEB128 varints, SymbolTable, and WAL/segment framing for Axiom."
+
+[dependencies]
+axiom-core = { path = "../axiom-core" }
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true
