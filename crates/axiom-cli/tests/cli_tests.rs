@@ -18,8 +18,11 @@ fn cli_bench_mem_succeeds() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("Axiom v5 Benchmarks (MemVfs, count=200)"));
+    assert!(stdout.contains("Axiom v6 Benchmarks (MemVfs, count=200)"));
     assert!(stdout.contains("seal_segment"));
+    assert!(stdout.contains("sequence_rga_edit"));
+    assert!(stdout.contains("blob_cas_put_get"));
+    assert!(stdout.contains("segment_compact"));
 }
 
 #[test]
@@ -69,6 +72,24 @@ fn cli_inspect_and_verify_real_store() {
             engine.append(main, a).unwrap();
         }
         engine.seal_segment().unwrap();
+
+        let ts2 = engine.clock().tick(100);
+        let extra = Assertion::builder(
+            AssertionId::from_u128(99),
+            KindId::from_label("attr:title"),
+            AssertionOp::Assert,
+            ts2,
+            Identity::from_label("actor:cli"),
+        )
+        .bind(
+            RoleId::from_label("subject"),
+            Atom::reference(Identity::from_u128(199)),
+        )
+        .bind(RoleId::from_label("value"), Atom::utf8("t-extra"))
+        .build()
+        .unwrap();
+        engine.append(main, extra).unwrap();
+        engine.seal_segment().unwrap();
     }
 
     let dir_str = dir.to_str().unwrap();
@@ -81,7 +102,7 @@ fn cli_inspect_and_verify_real_store() {
         "inspect stderr: {}",
         String::from_utf8_lossy(&inspect_out.stderr)
     );
-    assert!(String::from_utf8_lossy(&inspect_out.stdout).contains("segments        : 1"));
+    assert!(String::from_utf8_lossy(&inspect_out.stdout).contains("segments        : 2"));
 
     let verify_out = Command::new(AXIOM_BIN)
         .args(["verify", dir_str])
@@ -108,7 +129,7 @@ fn cli_inspect_and_verify_real_store() {
         String::from_utf8_lossy(&query_out.stderr)
     );
     let q_stdout = String::from_utf8_lossy(&query_out.stdout);
-    assert!(q_stdout.contains("UInt64(5)"), "stdout: {q_stdout}");
+    assert!(q_stdout.contains("UInt64(6)"), "stdout: {q_stdout}");
 
     let profile_out = Command::new(AXIOM_BIN)
         .args(["profile", dir_str])
@@ -125,6 +146,48 @@ fn cli_inspect_and_verify_real_store() {
         "stdout: {p_stdout}"
     );
     assert!(p_stdout.contains("vectors_indexed"), "stdout: {p_stdout}");
+
+    let compact_out = Command::new(AXIOM_BIN)
+        .args(["compact", dir_str])
+        .output()
+        .expect("run axiom compact");
+    assert!(
+        compact_out.status.success(),
+        "compact stderr: {}",
+        String::from_utf8_lossy(&compact_out.stderr)
+    );
+    let c_stdout = String::from_utf8_lossy(&compact_out.stdout);
+    assert!(c_stdout.contains("2 -> 1"), "stdout: {c_stdout}");
+
+    let blob_in = dir.join("sample.bin");
+    let blob_out = dir.join("restored.bin");
+    let payload = vec![0x3Cu8; 10 * 1024];
+    std::fs::write(&blob_in, &payload).unwrap();
+    let put_out = Command::new(AXIOM_BIN)
+        .args(["blob", "put", dir_str, blob_in.to_str().unwrap()])
+        .output()
+        .expect("run axiom blob put");
+    assert!(
+        put_out.status.success(),
+        "blob put stderr: {}",
+        String::from_utf8_lossy(&put_out.stderr)
+    );
+    let put_stdout = String::from_utf8_lossy(&put_out.stdout);
+    let hash = put_stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("sha256       : "))
+        .expect("sha256 line")
+        .trim();
+    let get_out = Command::new(AXIOM_BIN)
+        .args(["blob", "get", dir_str, hash, blob_out.to_str().unwrap()])
+        .output()
+        .expect("run axiom blob get");
+    assert!(
+        get_out.status.success(),
+        "blob get stderr: {}",
+        String::from_utf8_lossy(&get_out.stderr)
+    );
+    assert_eq!(std::fs::read(&blob_out).unwrap(), payload);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

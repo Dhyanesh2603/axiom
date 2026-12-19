@@ -490,7 +490,88 @@ fn run_bench_with_vfs<V: Vfs>(vfs: V, mode_name: &str, count: usize) -> Result<(
     }
     let sync_elapsed = sync_start.elapsed();
 
-    println!("=== Axiom v5 Benchmarks ({mode_name}, count={count}) ===");
+    // 18. v6 Causal RGA ordered sequence edits (200 insert/delete/project ops on MemVfs).
+    let mut seq_engine = AxiomEngine::open(
+        MemVfs::new(),
+        EngineConfig::new(Identity::from_label("db:axiom-v6-seq-bench")),
+    )
+    .map_err(|e| e.to_string())?;
+    let seq_main = seq_engine.main_frame();
+    let seq_id = Identity::from_label("seq:bench");
+    let seq_ops = 200usize;
+    let seq_start = Instant::now();
+    let mut last_elem = None;
+    for i in 0..seq_ops {
+        let elem = seq_engine
+            .seq_insert_after(seq_main, seq_id, last_elem, Atom::int64(i as i64), actor)
+            .map_err(|e| e.to_string())?;
+        if i % 10 == 9 {
+            seq_engine
+                .seq_delete(seq_main, elem, actor)
+                .map_err(|e| e.to_string())?;
+        }
+        last_elem = Some(elem);
+    }
+    let _ = seq_engine
+        .project_sequence(seq_main, seq_id)
+        .map_err(|e| e.to_string())?;
+    let seq_elapsed = seq_start.elapsed();
+
+    // 19. v6 `.axblob` CAS put + get (20 x 128 KiB verified roundtrips on MemVfs).
+    let blob_engine = AxiomEngine::open(
+        MemVfs::new(),
+        EngineConfig::new(Identity::from_label("db:axiom-v6-blob-bench")),
+    )
+    .map_err(|e| e.to_string())?;
+    let blob_runs = 20usize;
+    let blob_payload_len = 128 * 1024usize;
+    let mut blob_buf = vec![0x5Au8; blob_payload_len];
+    let blob_start = Instant::now();
+    for i in 0..blob_runs {
+        blob_buf[0] = i as u8;
+        let bref = blob_engine.put_blob(&blob_buf).map_err(|e| e.to_string())?;
+        let got = blob_engine.get_blob(&bref).map_err(|e| e.to_string())?;
+        assert_eq!(got.len(), blob_payload_len);
+    }
+    let blob_elapsed = blob_start.elapsed();
+
+    // 20. v6 Multi-segment merge compaction (4 x 50 assertions -> 1 unified `.axseg` v2).
+    let mut cmp_engine = AxiomEngine::open(
+        MemVfs::new(),
+        EngineConfig::new(Identity::from_label("db:axiom-v6-compact-bench")),
+    )
+    .map_err(|e| e.to_string())?;
+    let cmp_main = cmp_engine.main_frame();
+    for seg in 0..4u64 {
+        for i in 0..50u64 {
+            let idx = seg * 50 + i;
+            let ts = cmp_engine.clock().tick(20_000 + idx);
+            let a = Assertion::builder(
+                AssertionId::from_u128(900_000 + idx as u128),
+                k_attr,
+                AssertionOp::Assert,
+                ts,
+                actor,
+            )
+            .bind(
+                r_subject,
+                Atom::reference(Identity::from_u128(900_000 + idx as u128)),
+            )
+            .bind(
+                r_value,
+                Atom::utf8(format!("compact-entry-{idx:04}-shared-archetype")),
+            )
+            .build()
+            .map_err(|e| e.to_string())?;
+            cmp_engine.append(cmp_main, a).map_err(|e| e.to_string())?;
+        }
+        cmp_engine.seal_segment().map_err(|e| e.to_string())?;
+    }
+    let cmp_start = Instant::now();
+    let cmp_report = cmp_engine.compact_segments().map_err(|e| e.to_string())?;
+    let cmp_elapsed = cmp_start.elapsed();
+
+    println!("=== Axiom v6 Benchmarks ({mode_name}, count={count}) ===");
     println!(
         "  append (single)    : {:>6} ops in {:>8.2} ms ({:>10.0} ops/s, {:>8.1} us/op)",
         single_count,
@@ -609,6 +690,29 @@ fn run_bench_with_vfs<V: Vfs>(vfs: V, mode_name: &str, count: usize) -> Result<(
         sync_elapsed.as_secs_f64() * 1000.0,
         sync_runs as f64 / sync_elapsed.as_secs_f64().max(1e-9),
         sync_elapsed.as_secs_f64() * 1_000_000.0 / sync_runs as f64
+    );
+    println!(
+        "  sequence_rga_edit  : {:>6} ops  in {:>8.2} ms ({:>10.0} ops/s, {:>8.1} us/op)",
+        seq_ops,
+        seq_elapsed.as_secs_f64() * 1000.0,
+        seq_ops as f64 / seq_elapsed.as_secs_f64().max(1e-9),
+        seq_elapsed.as_secs_f64() * 1_000_000.0 / seq_ops as f64
+    );
+    println!(
+        "  blob_cas_put_get   : {:>6} x128K in {:>7.2} ms ({:>10.0} ops/s, {:>8.1} us/op)",
+        blob_runs,
+        blob_elapsed.as_secs_f64() * 1000.0,
+        blob_runs as f64 / blob_elapsed.as_secs_f64().max(1e-9),
+        blob_elapsed.as_secs_f64() * 1_000_000.0 / blob_runs as f64
+    );
+    println!(
+        "  segment_compact    : {}->{} segs in {:>7.2} ms ({}->{} bytes, {} assertions)",
+        cmp_report.segments_before,
+        cmp_report.segments_after,
+        cmp_elapsed.as_secs_f64() * 1000.0,
+        cmp_report.bytes_before,
+        cmp_report.bytes_after,
+        cmp_report.assertions_retained
     );
     let strata = engine.dual_strata_stats();
     println!(

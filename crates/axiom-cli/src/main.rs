@@ -1,6 +1,8 @@
 //! Developer CLI (`axiom`) for inspecting, verifying, benchmarking, and simulating Axiom stores.
 
 mod bench;
+mod blob;
+mod compact;
 mod inspect;
 mod profile;
 mod query;
@@ -17,6 +19,9 @@ fn print_usage() {
     eprintln!("  axiom inspect <dir>");
     eprintln!("  axiom verify <dir> [--db-id <label>]");
     eprintln!("  axiom profile <dir> [--db-id <label>]");
+    eprintln!("  axiom compact <dir> [--db-id <label>]");
+    eprintln!("  axiom blob put <dir> <file> [--db-id <label>]");
+    eprintln!("  axiom blob get <dir> <sha256_hex> <out_file> [--db-id <label>]");
     eprintln!("  axiom query <dir> \"<AQL>\" [--db-id <label>]");
     eprintln!("  axiom serve <dir> [--addr 127.0.0.1:7420] [--db-id <label>]");
     eprintln!("  axiom bench [--count <n>] [--mode mem|os]");
@@ -65,6 +70,50 @@ fn run() -> Result<(), String> {
                 .ok_or_else(|| "usage: axiom profile <dir> [--db-id <label>]".to_owned())?;
             let db_id_label = parse_flag_value(&args[2..], "--db-id")?;
             profile::run_profile(dir, db_id_label.as_deref())
+        }
+        "compact" => {
+            let dir = args
+                .get(1)
+                .ok_or_else(|| "usage: axiom compact <dir> [--db-id <label>]".to_owned())?;
+            let db_id_label = parse_flag_value(&args[2..], "--db-id")?;
+            compact::run_compact(dir, db_id_label.as_deref())
+        }
+        "blob" => {
+            let sub = args
+                .get(1)
+                .map(String::as_str)
+                .ok_or_else(|| "usage: axiom blob <put|get> ... (try --help)".to_owned())?;
+            match sub {
+                "put" => {
+                    let dir = args.get(2).ok_or_else(|| {
+                        "usage: axiom blob put <dir> <file> [--db-id <label>]".to_owned()
+                    })?;
+                    let file = args.get(3).ok_or_else(|| {
+                        "usage: axiom blob put <dir> <file> [--db-id <label>]".to_owned()
+                    })?;
+                    let db_id_label = parse_flag_value(&args[4..], "--db-id")?;
+                    blob::run_blob_put(dir, file, db_id_label.as_deref())
+                }
+                "get" => {
+                    let dir = args.get(2).ok_or_else(|| {
+                        "usage: axiom blob get <dir> <sha256_hex> <out_file> [--db-id <label>]"
+                            .to_owned()
+                    })?;
+                    let hex = args.get(3).ok_or_else(|| {
+                        "usage: axiom blob get <dir> <sha256_hex> <out_file> [--db-id <label>]"
+                            .to_owned()
+                    })?;
+                    let out = args.get(4).ok_or_else(|| {
+                        "usage: axiom blob get <dir> <sha256_hex> <out_file> [--db-id <label>]"
+                            .to_owned()
+                    })?;
+                    let db_id_label = parse_flag_value(&args[5..], "--db-id")?;
+                    blob::run_blob_get(dir, hex, out, db_id_label.as_deref())
+                }
+                other => Err(format!(
+                    "unknown blob subcommand '{other}' (expected put|get)"
+                )),
+            }
         }
         "serve" => {
             let dir = args.get(1).ok_or_else(|| {
