@@ -1,9 +1,9 @@
-//! `axiom bench [--count <n>] [--mode mem|os]` — Axiom v3 throughput & latency benchmarks.
+//! `axiom bench [--count <n>] [--mode mem|os]` — Axiom v1.0.0 throughput & latency benchmarks.
 
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use axiom_cluster::{ReplicaNode, sync_frames};
+use axiom_cluster::{ReplicaNode, sync_frame_over_tcp, sync_frames};
 use axiom_concurrency::ConcurrentAxiom;
 use axiom_core::{
     Assertion, AssertionId, AssertionOp, Atom, FrameId, FrameStack, Identity, KindId, RoleId,
@@ -571,7 +571,109 @@ fn run_bench_with_vfs<V: Vfs>(vfs: V, mode_name: &str, count: usize) -> Result<(
     let cmp_report = cmp_engine.compact_segments().map_err(|e| e.to_string())?;
     let cmp_elapsed = cmp_start.elapsed();
 
-    println!("=== Axiom v6 Benchmarks ({mode_name}, count={count}) ===");
+    // 21. v1.0 AQL GROUP BY + COUNT + AVG (100 runs over 120 sales across 4 departments).
+    let mut gb_engine = AxiomEngine::open(
+        MemVfs::new(),
+        EngineConfig::new(Identity::from_label("db:axiom-v1-groupby-bench")),
+    )
+    .map_err(|e| e.to_string())?;
+    let gb_main = gb_engine.main_frame();
+    let k_sale = KindId::from_label("bench:sale");
+    let r_dept = RoleId::from_label("dept");
+    let r_amount = RoleId::from_label("amount");
+    let depts = ["books", "games", "music", "tech"];
+    for i in 0..120u64 {
+        let ts = gb_engine.clock().tick(30_000 + i);
+        let a = Assertion::builder(
+            AssertionId::from_u128(1_100_000 + i as u128),
+            k_sale,
+            AssertionOp::Assert,
+            ts,
+            actor,
+        )
+        .bind(
+            r_subject,
+            Atom::reference(Identity::from_u128(1_100_000 + i as u128)),
+        )
+        .bind(r_dept, Atom::utf8(depts[(i % 4) as usize]))
+        .bind(r_amount, Atom::int64(((i * 13) % 200 + 10) as i64))
+        .build()
+        .map_err(|e| e.to_string())?;
+        gb_engine.append(gb_main, a).map_err(|e| e.to_string())?;
+    }
+    let gb_aql = r#"FIND ?d, COUNT(?s), AVG(?a) IN "main" WHERE (kind: "bench:sale", subject: ?s, dept: ?d, amount: ?a) GROUP BY ?d ORDER BY ?d ASC"#;
+    let gb_runs = 100usize;
+    let gb_start = Instant::now();
+    for _ in 0..gb_runs {
+        let _ = QueryEngine::execute(&gb_engine, gb_aql).map_err(|e| e.to_string())?;
+    }
+    let gb_elapsed = gb_start.elapsed();
+
+    // 22. v1.0 `.axview` binary checkpoint encode + CRC32C-verified decode (20 roundtrips).
+    let view_for_ckpt = IncrementalView::create(
+        &gb_engine,
+        r#"FIND ?s, ?d IN "main" WHERE (kind: "bench:sale", subject: ?s, dept: ?d)"#,
+    )
+    .map_err(|e| e.to_string())?;
+    let ckpt_runs = 20usize;
+    let mut ckpt_bytes = 0usize;
+    let ckpt_start = Instant::now();
+    for _ in 0..ckpt_runs {
+        let encoded = view_for_ckpt
+            .encode_checkpoint()
+            .map_err(|e| e.to_string())?;
+        ckpt_bytes = encoded.len();
+        let restored = IncrementalView::decode_checkpoint(&encoded).map_err(|e| e.to_string())?;
+        assert_eq!(restored.rows().len(), 120);
+    }
+    let ckpt_elapsed = ckpt_start.elapsed();
+
+    // 23. v1.0 Live TCP Merkle-DAG anti-entropy sync (20 delta rounds over loopback AXNP).
+    let tcp_sync_db = Identity::from_label("db:axiom-v1-tcp-sync-bench");
+    let tcp_src = AxiomEngine::open(
+        MemVfs::new(),
+        EngineConfig::new(tcp_sync_db).with_node_id(1),
+    )
+    .map_err(|e| e.to_string())?;
+    let tcp_main = tcp_src.main_frame();
+    let tcp_src_shared = ConcurrentAxiom::from_engine(tcp_src);
+    let mut tcp_server =
+        AxiomServer::bind("127.0.0.1:0", tcp_src_shared.clone()).map_err(|e| e.to_string())?;
+    let tcp_addr = tcp_server.local_addr();
+    let mut tcp_dst = AxiomEngine::open(
+        MemVfs::new(),
+        EngineConfig::new(tcp_sync_db).with_node_id(2),
+    )
+    .map_err(|e| e.to_string())?;
+    let tcp_sync_runs = 20usize;
+    let tcp_sync_start = Instant::now();
+    for i in 0..tcp_sync_runs {
+        tcp_src_shared
+            .write(|eng| {
+                let ts = eng.clock().tick(40_000 + i as u64);
+                let a = Assertion::builder(
+                    AssertionId::from_u128(1_500_000 + i as u128),
+                    k_attr,
+                    AssertionOp::Assert,
+                    ts,
+                    actor,
+                )
+                .bind(
+                    r_subject,
+                    Atom::reference(Identity::from_u128(1_500_000 + i as u128)),
+                )
+                .bind(r_value, Atom::int64(i as i64))
+                .build()
+                .map_err(axiom_engine::EngineError::Core)?;
+                eng.append(tcp_main, a)
+            })
+            .map_err(|e| e.to_string())?;
+        let _ = sync_frame_over_tcp(&mut tcp_dst, tcp_addr, tcp_main)?;
+    }
+    let tcp_sync_elapsed = tcp_sync_start.elapsed();
+    tcp_server.shutdown();
+
+    println!("=== Axiom v1.0.0 Benchmarks ({mode_name}, count={count}) ===");
     println!(
         "  append (single)    : {:>6} ops in {:>8.2} ms ({:>10.0} ops/s, {:>8.1} us/op)",
         single_count,
@@ -713,6 +815,28 @@ fn run_bench_with_vfs<V: Vfs>(vfs: V, mode_name: &str, count: usize) -> Result<(
         cmp_report.bytes_before,
         cmp_report.bytes_after,
         cmp_report.assertions_retained
+    );
+    println!(
+        "  aql_group_by_avg   : {:>6} runs in {:>8.2} ms ({:>10.0} q/s, {:>8.1} us/q)",
+        gb_runs,
+        gb_elapsed.as_secs_f64() * 1000.0,
+        gb_runs as f64 / gb_elapsed.as_secs_f64().max(1e-9),
+        gb_elapsed.as_secs_f64() * 1_000_000.0 / gb_runs as f64
+    );
+    println!(
+        "  view_checkpoint_rt : {:>6} rts  in {:>8.2} ms ({:>10.0} rt/s, {:>8.1} us/rt, {} B)",
+        ckpt_runs,
+        ckpt_elapsed.as_secs_f64() * 1000.0,
+        ckpt_runs as f64 / ckpt_elapsed.as_secs_f64().max(1e-9),
+        ckpt_elapsed.as_secs_f64() * 1_000_000.0 / ckpt_runs as f64,
+        ckpt_bytes
+    );
+    println!(
+        "  tcp_merkle_sync    : {:>6} rnds in {:>8.2} ms ({:>10.0} rnd/s, {:>8.1} us/rnd)",
+        tcp_sync_runs,
+        tcp_sync_elapsed.as_secs_f64() * 1000.0,
+        tcp_sync_runs as f64 / tcp_sync_elapsed.as_secs_f64().max(1e-9),
+        tcp_sync_elapsed.as_secs_f64() * 1_000_000.0 / tcp_sync_runs as f64
     );
     let strata = engine.dual_strata_stats();
     println!(

@@ -1,4 +1,5 @@
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axiom_core::{Assertion, AssertionId, AssertionOp, Atom, Identity, KindId, RoleId};
@@ -18,11 +19,14 @@ fn cli_bench_mem_succeeds() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("Axiom v6 Benchmarks (MemVfs, count=200)"));
+    assert!(stdout.contains("Axiom v1.0.0 Benchmarks (MemVfs, count=200)"));
     assert!(stdout.contains("seal_segment"));
     assert!(stdout.contains("sequence_rga_edit"));
     assert!(stdout.contains("blob_cas_put_get"));
     assert!(stdout.contains("segment_compact"));
+    assert!(stdout.contains("aql_group_by_avg"));
+    assert!(stdout.contains("view_checkpoint_rt"));
+    assert!(stdout.contains("tcp_merkle_sync"));
 }
 
 #[test]
@@ -188,6 +192,33 @@ fn cli_inspect_and_verify_real_store() {
         String::from_utf8_lossy(&get_out.stderr)
     );
     assert_eq!(std::fs::read(&blob_out).unwrap(), payload);
+
+    // Verify piped `axiom repl` handles .profile, AQL query, and .quit cleanly.
+    let mut repl_child = Command::new(AXIOM_BIN)
+        .args(["repl", dir_str])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn axiom repl");
+    {
+        let stdin = repl_child.stdin.as_mut().expect("repl stdin");
+        stdin
+            .write_all(
+                b".profile\nFIND COUNT(?s) IN \"main\" WHERE (kind: \"attr:title\", subject: ?s, value: ?v)\n.quit\n",
+            )
+            .unwrap();
+    }
+    let repl_out = repl_child.wait_with_output().expect("wait axiom repl");
+    assert!(
+        repl_out.status.success(),
+        "repl stderr: {}",
+        String::from_utf8_lossy(&repl_out.stderr)
+    );
+    let r_stdout = String::from_utf8_lossy(&repl_out.stdout);
+    assert!(r_stdout.contains("Axiom REPL v1.0.0"), "stdout: {r_stdout}");
+    assert!(r_stdout.contains("assertions=6"), "stdout: {r_stdout}");
+    assert!(r_stdout.contains("UInt64(6)"), "stdout: {r_stdout}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
