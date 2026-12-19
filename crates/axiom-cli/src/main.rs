@@ -1,0 +1,98 @@
+//! Developer CLI (`axiom`) for inspecting, verifying, benchmarking, and simulating Axiom stores.
+
+mod bench;
+mod inspect;
+mod sim;
+mod verify;
+
+use std::env;
+use std::process::ExitCode;
+
+fn print_usage() {
+    eprintln!("Axiom CLI v{}", env!("CARGO_PKG_VERSION"));
+    eprintln!("Usage:");
+    eprintln!("  axiom inspect <dir>");
+    eprintln!("  axiom verify <dir> [--db-id <label>]");
+    eprintln!("  axiom bench [--count <n>] [--mode mem|os]");
+    eprintln!("  axiom sim [--seeds <n>] [--steps <n>]");
+    eprintln!("  axiom --help");
+}
+
+fn parse_flag_value(args: &[String], flag: &str) -> Result<Option<String>, String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| format!("missing value for {flag}"))?;
+            return Ok(Some(val.clone()));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        print_usage();
+        return Ok(());
+    }
+
+    match args[0].as_str() {
+        "inspect" => {
+            let dir = args
+                .get(1)
+                .ok_or_else(|| "usage: axiom inspect <dir>".to_owned())?;
+            inspect::run_inspect(dir)
+        }
+        "verify" => {
+            let dir = args
+                .get(1)
+                .ok_or_else(|| "usage: axiom verify <dir> [--db-id <label>]".to_owned())?;
+            let db_id_label = parse_flag_value(&args[2..], "--db-id")?;
+            verify::run_verify(dir, db_id_label.as_deref())
+        }
+        "bench" => {
+            let count = match parse_flag_value(&args[1..], "--count")? {
+                Some(raw) => raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --count value: {raw}"))?,
+                None => 1_000,
+            };
+            let mode = parse_flag_value(&args[1..], "--mode")?.unwrap_or_else(|| "mem".to_owned());
+            let use_os_vfs = match mode.as_str() {
+                "mem" => false,
+                "os" => true,
+                other => return Err(format!("invalid --mode value '{other}' (expected mem|os)")),
+            };
+            bench::run_bench(count, use_os_vfs)
+        }
+        "sim" => {
+            let seeds = match parse_flag_value(&args[1..], "--seeds")? {
+                Some(raw) => raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --seeds value: {raw}"))?,
+                None => 100,
+            };
+            let steps = match parse_flag_value(&args[1..], "--steps")? {
+                Some(raw) => raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --steps value: {raw}"))?,
+                None => 50,
+            };
+            sim::run_sim_cli(seeds, steps)
+        }
+        other => Err(format!("unknown subcommand '{other}' (try --help)")),
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "axiom-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Developer CLI (inspect, verify, bench, sim) for Axiom — Causal Hyper-Fabric Storage Engine."
+
+[[bin]]
+name = "axiom"
+path = "src/main.rs"
+
+[dependencies]
+axiom-core = { path = "../axiom-core" }
+axiom-codec = { path = "../axiom-codec" }
+axiom-storage = { path = "../axiom-storage" }
+axiom-index = { path = "../axiom-index" }
+axiom-engine = { path = "../axiom-engine" }
+axiom-sim = { path = "../axiom-sim" }
+
+[lints]
+workspace = true
