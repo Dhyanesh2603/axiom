@@ -1,0 +1,20 @@
+//! Durable storage engine primitives for **Axiom**:
+//! - [`Vfs`] abstraction with real OS backend ([`OsVfs`]) and fault-injecting crash simulator ([`MemVfs`])
+//! - Crash-safe Write-Ahead Log ([`Wal`], `.axwal`) with torn-write tail truncation
+//! - Immutable Causal Segments ([`write_segment`], [`read_segment`], `.axseg`)
+//! - Atomic generation-numbered Manifest ([`Manifest`], `.axman`)
+//! - Unified [`StorageManager`] orchestrating recovery, commits, and segment sealing
+
+pub mod error;
+pub mod manifest;
+pub mod segment;
+pub mod store;
+pub mod vfs;
+pub mod wal;
+
+pub use error::StorageError;
+pub use manifest::{FrameDescriptor, Manifest, load_latest_manifest, write_manifest};
+pub use segment::{LoadedSegment, read_segment, segment_filename, write_segment};
+pub use store::{RecoveredBatch, RecoveredStorage, StorageManager};
+pub use vfs::{MemVfs, OsVfs, Vfs};
+pub use wal::{WAL_FILENAME, Wal, WalRecovery};

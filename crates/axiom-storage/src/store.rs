@@ -1,0 +1,221 @@
+//! Unified `StorageManager` orchestrating `.axman`, `.axseg`, and `.axwal`.
+
+use axiom_codec::{
+    ByteReader, ByteWriter, CodecError, SymbolTable, WalRecordKind, decode_assertion_block,
+    decode_symbol_table_block, encode_assertion_block, encode_symbol_table_block,
+};
+use axiom_core::{Assertion, FrameId, Identity};
+
+use crate::error::StorageError;
+use crate::manifest::{FrameDescriptor, Manifest, load_latest_manifest, write_manifest};
+use crate::segment::{DEFAULT_BLOCK_TARGET_ENTRIES, LoadedSegment, read_segment, write_segment};
+use crate::vfs::Vfs;
+use crate::wal::Wal;
+
+/// Decoded batch recovered from a `WalRecordKind::BatchCommit` record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveredBatch {
+    pub lsn: u64,
+    pub frame_id: FrameId,
+    pub assertions: Vec<Assertion>,
+}
+
+/// Complete recovered state returned by [`StorageManager::open_or_create`].
+#[derive(Debug, Clone)]
+pub struct RecoveredStorage {
+    pub manifest: Manifest,
+    pub segments: Vec<LoadedSegment>,
+    pub replayed_batches: Vec<RecoveredBatch>,
+    pub replayed_frames: Vec<FrameDescriptor>,
+    pub wal_truncated_bytes: usize,
+}
+
+/// Coordinates durable commits, immutable segment sealing, manifests, and crash recovery.
+#[derive(Debug, Clone)]
+pub struct StorageManager<V: Vfs> {
+    vfs: V,
+    manifest: Manifest,
+    wal: Wal<V>,
+}
+
+impl<V: Vfs> StorageManager<V> {
+    /// Opens an existing Axiom database or initializes a fresh one in `vfs`.
+    ///
+    /// Recovery steps (Axiom 9):
+    /// 1. Clean orphaned `.tmp` files.
+    /// 2. Load the highest CRC32C-valid `.axman` manifest generation.
+    /// 3. Load and verify every referenced `.axseg` segment.
+    /// 4. Open `.axwal`, truncate any torn/corrupt tail, and return records with `lsn > checkpoint_lsn`.
+    pub fn open_or_create(
+        vfs: V,
+        db_id: Identity,
+    ) -> Result<(Self, RecoveredStorage), StorageError> {
+        cleanup_temp_files(&vfs)?;
+
+        let manifest = match load_latest_manifest(&vfs)? {
+            Some(m) => {
+                if m.db_id != db_id {
+                    return Err(StorageError::DbIdMismatch {
+                        expected: db_id.to_string(),
+                        found: m.db_id.to_string(),
+                    });
+                }
+                m
+            }
+            None => {
+                let m = Manifest::initial(db_id);
+                write_manifest(&vfs, &m)?;
+                m
+            }
+        };
+
+        let mut segments = Vec::with_capacity(manifest.segments.len());
+        for &seg_id in &manifest.segments {
+            segments.push(read_segment(&vfs, seg_id)?);
+        }
+
+        let (wal, wal_recovery) = Wal::open_or_create(
+            vfs.clone(),
+            db_id,
+            manifest.wal_epoch,
+            manifest.checkpoint_lsn.saturating_add(1),
+        )?;
+
+        let mut replayed_batches = Vec::new();
+        let mut replayed_frames = Vec::new();
+        for rec in wal_recovery.records {
+            if rec.lsn <= manifest.checkpoint_lsn {
+                continue;
+            }
+            match rec.kind {
+                WalRecordKind::BatchCommit => {
+                    let (frame_id, assertions) = decode_batch_payload(&rec.payload)?;
+                    replayed_batches.push(RecoveredBatch {
+                        lsn: rec.lsn,
+                        frame_id,
+                        assertions,
+                    });
+                }
+                WalRecordKind::FrameCreate => {
+                    let mut reader = ByteReader::new(&rec.payload);
+                    let desc = FrameDescriptor::decode_from(&mut reader)?;
+                    reader.finish_exact()?;
+                    replayed_frames.push(desc);
+                }
+                WalRecordKind::FrameMerge | WalRecordKind::CheckpointMarker => {
+                    // Metadata/marker records handled cleanly during replay.
+                }
+            }
+        }
+
+        let recovered = RecoveredStorage {
+            manifest: manifest.clone(),
+            segments,
+            replayed_batches,
+            replayed_frames,
+            wal_truncated_bytes: wal_recovery.truncated_bytes,
+        };
+        Ok((Self { vfs, manifest, wal }, recovered))
+    }
+
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    pub fn vfs(&self) -> &V {
+        &self.vfs
+    }
+
+    /// Durably appends a self-contained `BatchCommit` WAL record (`frame_id | SymbolTableBlock | AssertionBlock`).
+    pub fn commit_assertions(
+        &mut self,
+        frame_id: FrameId,
+        assertions: &[Assertion],
+    ) -> Result<u64, StorageError> {
+        let payload = encode_batch_payload(frame_id, assertions)?;
+        self.wal.append_record(WalRecordKind::BatchCommit, payload)
+    }
+
+    /// Durably appends a `FrameCreate` record for `frame`.
+    pub fn commit_frame_create(&mut self, frame: &FrameDescriptor) -> Result<u64, StorageError> {
+        let mut writer = ByteWriter::new();
+        frame.encode_into(&mut writer);
+        self.wal
+            .append_record(WalRecordKind::FrameCreate, writer.into_bytes())
+    }
+
+    /// Seals `assertions` into a new immutable `.axseg` segment, advances and persists `.axman`
+    /// with the latest `frames` and checkpoint LSN, and atomically rotates `.axwal`.
+    pub fn seal_segment(
+        &mut self,
+        assertions: &[Assertion],
+        frames: Vec<FrameDescriptor>,
+    ) -> Result<u64, StorageError> {
+        let seg_id = self.manifest.next_segment_id;
+        write_segment(&self.vfs, seg_id, assertions, DEFAULT_BLOCK_TARGET_ENTRIES)?;
+
+        let checkpoint_lsn = self.wal.last_committed_lsn();
+        let next_epoch = self.manifest.wal_epoch.checked_add(1).unwrap_or(1);
+        let mut next_manifest = self.manifest.clone();
+        next_manifest.generation = next_manifest.generation.checked_add(1).unwrap_or(1);
+        next_manifest.checkpoint_lsn = checkpoint_lsn;
+        next_manifest.wal_epoch = next_epoch;
+        next_manifest.next_segment_id = seg_id.checked_add(1).unwrap_or(seg_id + 1);
+        next_manifest.segments.push(seg_id);
+        next_manifest.frames = frames;
+
+        write_manifest(&self.vfs, &next_manifest)?;
+        self.wal
+            .reset_after_checkpoint(next_epoch, checkpoint_lsn)?;
+        self.manifest = next_manifest;
+        Ok(seg_id)
+    }
+
+    /// Loads and CRC32C-verifies an immutable `.axseg` segment by ID.
+    pub fn read_segment(&self, segment_id: u64) -> Result<LoadedSegment, StorageError> {
+        read_segment(&self.vfs, segment_id)
+    }
+}
+
+fn encode_batch_payload(
+    frame_id: FrameId,
+    assertions: &[Assertion],
+) -> Result<Vec<u8>, StorageError> {
+    let mut symbols = SymbolTable::new();
+    let assertion_block = encode_assertion_block(assertions, &mut symbols)?;
+    let sym_block = encode_symbol_table_block(&symbols)?;
+
+    let mut out = ByteWriter::with_capacity(16 + sym_block.len() + assertion_block.len());
+    out.write_identity(frame_id.as_identity());
+    out.write_bytes(&sym_block);
+    out.write_bytes(&assertion_block);
+    Ok(out.into_bytes())
+}
+
+fn decode_batch_payload(payload: &[u8]) -> Result<(FrameId, Vec<Assertion>), CodecError> {
+    let mut reader = ByteReader::new(payload);
+    let frame_id = FrameId::from_identity(reader.read_identity()?);
+    let rest = reader.remaining_slice();
+    let (symbols, sym_consumed) = decode_symbol_table_block(rest)?;
+    let (assertions, block_consumed) = decode_assertion_block(&rest[sym_consumed..], &symbols)?;
+    if sym_consumed + block_consumed != rest.len() {
+        return Err(CodecError::TrailingBytes(
+            rest.len() - sym_consumed - block_consumed,
+        ));
+    }
+    Ok((frame_id, assertions))
+}
+
+fn cleanup_temp_files<V: Vfs>(vfs: &V) -> Result<(), StorageError> {
+    let mut removed = false;
+    for name in vfs.list_dir()? {
+        if name.ends_with(".tmp") {
+            vfs.remove(&name)?;
+            removed = true;
+        }
+    }
+    if removed {
+        vfs.sync_dir()?;
+    }
+    Ok(())
+}

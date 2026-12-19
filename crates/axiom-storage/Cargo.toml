@@ -1,0 +1,15 @@
+[package]
+name = "axiom-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Vfs abstraction (OsVfs + fault-injecting MemVfs), crash-safe .axwal WAL, immutable .axseg segments, and atomic .axman manifests for Axiom."
+
+[dependencies]
+axiom-core = { path = "../axiom-core" }
+axiom-codec = { path = "../axiom-codec" }
+
+[lints]
+workspace = true

@@ -2,6 +2,7 @@
 members = [
     "crates/axiom-core",
     "crates/axiom-codec",
+    "crates/axiom-storage",
 ]
 resolver = "2"
 
