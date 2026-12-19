@@ -1,10 +1,13 @@
 //! Immutable Causal Segment (`.axseg`) writer and strict CRC32C-validating reader.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axiom_codec::{
-    SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN, SegmentFooter, SegmentHeader, SymbolTable,
-    decode_assertion_block, decode_symbol_table_block, encode_assertion_block,
+    ARCHETYPE_MIN_GROUP_SIZE, ArchetypeSignature, BlockDirEntry, BlockKind,
+    SEG_FLAG_ARCHETYPE_PACKED, SEGMENT_FOOTER_LEN, SEGMENT_FORMAT_VERSION_V2, SEGMENT_HEADER_LEN,
+    SegmentFooter, SegmentHeader, SymbolTable, archetype_signature_of, decode_archetype_block,
+    decode_assertion_block, decode_block_directory, decode_symbol_table_block,
+    encode_archetype_block, encode_assertion_block, encode_block_directory,
     encode_symbol_table_block,
 };
 use axiom_core::{Assertion, AssertionId, HlcTimestamp};
@@ -24,13 +27,136 @@ fn segment_tmp_filename(segment_id: u64) -> String {
     format!("seg-{segment_id:016}.axseg.tmp")
 }
 
-/// Verified in-memory representation of a loaded immutable `.axseg` file.
+/// Verified in-memory representation of a loaded immutable `.axseg` file (v1 or v2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedSegment {
     pub header: SegmentHeader,
     pub footer: SegmentFooter,
     pub symbols: SymbolTable,
+    pub block_dir: Vec<BlockDirEntry>,
     pub assertions: Vec<Assertion>,
+}
+
+impl LoadedSegment {
+    /// Number of columnar `ArchetypeBlock`s inside this segment (0 for v1 segments).
+    pub fn archetype_block_count(&self) -> usize {
+        self.block_dir
+            .iter()
+            .filter(|e| e.kind == BlockKind::Archetype)
+            .count()
+    }
+}
+
+fn compute_hlc_bounds(assertions: &[Assertion]) -> (HlcTimestamp, HlcTimestamp) {
+    let mut min_hlc = HlcTimestamp::new(u64::MAX, u32::MAX, u32::MAX);
+    let mut max_hlc = HlcTimestamp::new(0, 0, 0);
+    if assertions.is_empty() {
+        min_hlc = HlcTimestamp::zero(0);
+    } else {
+        for a in assertions {
+            if a.t_assert < min_hlc {
+                min_hlc = a.t_assert;
+            }
+            if a.t_assert > max_hlc {
+                max_hlc = a.t_assert;
+            }
+        }
+    }
+    (min_hlc, max_hlc)
+}
+
+/// Writes an immutable `.axseg` **v2** segment with Emergent-Shape Archetype packing:
+/// assertions sharing an [`ArchetypeSignature`] with `>= 4` members are packed into
+/// compressed columnar `ArchetypeBlock`s; rare/singleton shapes use `Raw` blocks.
+pub fn write_segment_v2<V: Vfs>(
+    vfs: &V,
+    segment_id: u64,
+    assertions: &[Assertion],
+    block_target_entries: usize,
+) -> Result<(SegmentHeader, SegmentFooter), StorageError> {
+    let chunk_size = block_target_entries.max(1);
+    let (min_hlc, max_hlc) = compute_hlc_bounds(assertions);
+    let mut header = SegmentHeader::new(segment_id, min_hlc, max_hlc);
+    header.format_version = SEGMENT_FORMAT_VERSION_V2;
+    header.flags = SEG_FLAG_ARCHETYPE_PACKED;
+
+    let mut symbols = SymbolTable::new();
+    let mut groups: BTreeMap<ArchetypeSignature, Vec<Assertion>> = BTreeMap::new();
+    for a in assertions {
+        let sig = archetype_signature_of(a, &mut symbols);
+        groups.entry(sig).or_default().push(a.clone());
+    }
+
+    let mut file_bytes = Vec::new();
+    file_bytes.extend_from_slice(&header.encode());
+
+    let mut dir_entries = Vec::new();
+    let mut raw_leftovers: Vec<Assertion> = Vec::new();
+
+    for (sig, group) in groups {
+        if group.len() >= ARCHETYPE_MIN_GROUP_SIZE {
+            for chunk in group.chunks(chunk_size) {
+                let offset = file_bytes.len() as u64;
+                let block = encode_archetype_block(&sig, chunk, &mut symbols)?;
+                let len = u32::try_from(block.len()).map_err(|_| StorageError::CorruptSegment {
+                    segment_id,
+                    reason: "archetype block exceeds u32::MAX".to_owned(),
+                })?;
+                file_bytes.extend_from_slice(&block);
+                dir_entries.push(BlockDirEntry {
+                    offset,
+                    len,
+                    kind: BlockKind::Archetype,
+                    entry_count: chunk.len() as u32,
+                });
+            }
+        } else {
+            raw_leftovers.extend(group);
+        }
+    }
+
+    for chunk in raw_leftovers.chunks(chunk_size) {
+        let offset = file_bytes.len() as u64;
+        let block = encode_assertion_block(chunk, &mut symbols)?;
+        let len = u32::try_from(block.len()).map_err(|_| StorageError::CorruptSegment {
+            segment_id,
+            reason: "raw block exceeds u32::MAX".to_owned(),
+        })?;
+        file_bytes.extend_from_slice(&block);
+        dir_entries.push(BlockDirEntry {
+            offset,
+            len,
+            kind: BlockKind::Raw,
+            entry_count: chunk.len() as u32,
+        });
+    }
+
+    let block_dir_offset = file_bytes.len() as u64;
+    let dir_block = encode_block_directory(&dir_entries)?;
+    file_bytes.extend_from_slice(&dir_block);
+
+    let symbol_table_offset = file_bytes.len() as u64;
+    let sym_block = encode_symbol_table_block(&symbols)?;
+    file_bytes.extend_from_slice(&sym_block);
+
+    let frontier_digest = compute_frontier_digest(assertions);
+    let footer = SegmentFooter {
+        block_dir_offset,
+        symbol_table_offset,
+        assertion_count: assertions.len() as u64,
+        block_count: dir_entries.len() as u64,
+        frontier_digest,
+    };
+    file_bytes.extend_from_slice(&footer.encode());
+
+    let tmp_name = segment_tmp_filename(segment_id);
+    let final_name = segment_filename(segment_id);
+    vfs.write_all(&tmp_name, &file_bytes)?;
+    vfs.sync_file(&tmp_name)?;
+    vfs.rename(&tmp_name, &final_name)?;
+    vfs.sync_dir()?;
+
+    Ok((header, footer))
 }
 
 /// Writes an immutable `.axseg` segment atomically via temp-file -> `sync_file` ->
@@ -141,13 +267,58 @@ pub fn read_segment<V: Vfs>(vfs: &V, segment_id: u64) -> Result<LoadedSegment, S
 
     let mut pos = SEGMENT_HEADER_LEN;
     let mut blocks_read = 0u64;
+    let mut block_dir = Vec::new();
     let mut assertions = Vec::with_capacity(usize::try_from(footer.assertion_count).unwrap_or(0));
 
-    while pos < sym_offset {
-        let (batch, consumed) = decode_assertion_block(&data[pos..sym_offset], &symbols)?;
-        assertions.extend(batch);
-        pos += consumed;
-        blocks_read += 1;
+    if header.format_version == SEGMENT_FORMAT_VERSION_V2 {
+        let dir_offset =
+            usize::try_from(footer.block_dir_offset).map_err(|_| StorageError::CorruptSegment {
+                segment_id,
+                reason: "block_dir_offset overflow".to_owned(),
+            })?;
+        if dir_offset < SEGMENT_HEADER_LEN || dir_offset > sym_offset {
+            return Err(StorageError::CorruptSegment {
+                segment_id,
+                reason: format!("invalid block_dir_offset {dir_offset}"),
+            });
+        }
+        let (parsed_dir, dir_consumed) = decode_block_directory(&data[dir_offset..sym_offset])?;
+        if dir_offset + dir_consumed != sym_offset {
+            return Err(StorageError::CorruptSegment {
+                segment_id,
+                reason: "unexpected trailing bytes after BlockDirectory".to_owned(),
+            });
+        }
+        for entry in &parsed_dir {
+            let start = entry.offset as usize;
+            let end = start.saturating_add(entry.len as usize);
+            if start < SEGMENT_HEADER_LEN || end > dir_offset {
+                return Err(StorageError::CorruptSegment {
+                    segment_id,
+                    reason: format!("block directory range {start}..{end} out of bounds"),
+                });
+            }
+            let (batch, consumed) = match entry.kind {
+                BlockKind::Raw => decode_assertion_block(&data[start..end], &symbols)?,
+                BlockKind::Archetype => decode_archetype_block(&data[start..end], &symbols)?,
+            };
+            if consumed != entry.len as usize || batch.len() != entry.entry_count as usize {
+                return Err(StorageError::CorruptSegment {
+                    segment_id,
+                    reason: "block directory size/count mismatch".to_owned(),
+                });
+            }
+            assertions.extend(batch);
+            blocks_read += 1;
+        }
+        block_dir = parsed_dir;
+    } else {
+        while pos < sym_offset {
+            let (batch, consumed) = decode_assertion_block(&data[pos..sym_offset], &symbols)?;
+            assertions.extend(batch);
+            pos += consumed;
+            blocks_read += 1;
+        }
     }
 
     if blocks_read != footer.block_count {
@@ -181,6 +352,7 @@ pub fn read_segment<V: Vfs>(vfs: &V, segment_id: u64) -> Result<LoadedSegment, S
         header,
         footer,
         symbols,
+        block_dir,
         assertions,
     })
 }

@@ -5,17 +5,35 @@ use axiom_core::{Atom, CanonicalF32, CanonicalF64, Literal};
 use crate::cursor::{ByteReader, ByteWriter};
 use crate::error::CodecError;
 
-const TAG_REF: u8 = 0;
-const TAG_NULL: u8 = 1;
-const TAG_BOOL: u8 = 2;
-const TAG_INT64: u8 = 3;
-const TAG_UINT64: u8 = 4;
-const TAG_FLOAT64: u8 = 5;
-const TAG_DECIMAL128: u8 = 6;
-const TAG_TIMESTAMP: u8 = 7;
-const TAG_UTF8: u8 = 8;
-const TAG_BYTES: u8 = 9;
-const TAG_VEC_F32: u8 = 10;
+pub const TAG_REF: u8 = 0;
+pub const TAG_NULL: u8 = 1;
+pub const TAG_BOOL: u8 = 2;
+pub const TAG_INT64: u8 = 3;
+pub const TAG_UINT64: u8 = 4;
+pub const TAG_FLOAT64: u8 = 5;
+pub const TAG_DECIMAL128: u8 = 6;
+pub const TAG_TIMESTAMP: u8 = 7;
+pub const TAG_UTF8: u8 = 8;
+pub const TAG_BYTES: u8 = 9;
+pub const TAG_VEC_F32: u8 = 10;
+
+/// Returns the canonical wire tag (`0..=10`) for `atom`.
+#[inline]
+pub const fn atom_tag(atom: &Atom) -> u8 {
+    match atom {
+        Atom::Ref(_) => TAG_REF,
+        Atom::Lit(Literal::Null) => TAG_NULL,
+        Atom::Lit(Literal::Bool(_)) => TAG_BOOL,
+        Atom::Lit(Literal::Int64(_)) => TAG_INT64,
+        Atom::Lit(Literal::UInt64(_)) => TAG_UINT64,
+        Atom::Lit(Literal::Float64(_)) => TAG_FLOAT64,
+        Atom::Lit(Literal::Decimal128(_)) => TAG_DECIMAL128,
+        Atom::Lit(Literal::Timestamp(_)) => TAG_TIMESTAMP,
+        Atom::Lit(Literal::Utf8(_)) => TAG_UTF8,
+        Atom::Lit(Literal::Bytes(_)) => TAG_BYTES,
+        Atom::Lit(Literal::VecF32(_)) => TAG_VEC_F32,
+    }
+}
 
 /// Encodes an [`Atom`] as `(atom_tag: u8, atom_bytes)`.
 pub fn encode_atom(atom: &Atom, out: &mut ByteWriter) -> Result<(), CodecError> {

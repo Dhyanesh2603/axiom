@@ -8,7 +8,9 @@ use axiom_core::{Assertion, AssertionId, FrameId, Identity};
 
 use crate::error::StorageError;
 use crate::manifest::{FrameDescriptor, Manifest, load_latest_manifest, write_manifest};
-use crate::segment::{DEFAULT_BLOCK_TARGET_ENTRIES, LoadedSegment, read_segment, write_segment};
+use crate::segment::{
+    DEFAULT_BLOCK_TARGET_ENTRIES, LoadedSegment, read_segment, segment_filename, write_segment_v2,
+};
 use crate::vfs::Vfs;
 use crate::wal::Wal;
 
@@ -37,6 +39,7 @@ pub struct RecoveredStorage {
     pub replayed_batches: Vec<RecoveredBatch>,
     pub replayed_frames: Vec<FrameDescriptor>,
     pub replayed_merges: Vec<RecoveredMerge>,
+    pub replayed_drops: Vec<FrameId>,
     pub wal_truncated_bytes: usize,
 }
 
@@ -94,6 +97,7 @@ impl<V: Vfs> StorageManager<V> {
         let mut replayed_batches = Vec::new();
         let mut replayed_frames = Vec::new();
         let mut replayed_merges = Vec::new();
+        let mut replayed_drops = Vec::new();
         for rec in wal_recovery.records {
             if rec.lsn <= manifest.checkpoint_lsn {
                 continue;
@@ -123,6 +127,12 @@ impl<V: Vfs> StorageManager<V> {
                         resolution_assertions,
                     });
                 }
+                WalRecordKind::FrameDrop => {
+                    let mut reader = ByteReader::new(&rec.payload);
+                    let fid = FrameId::from_identity(reader.read_identity()?);
+                    reader.finish_exact()?;
+                    replayed_drops.push(fid);
+                }
                 WalRecordKind::CheckpointMarker => {
                     // Checkpoint marker record handled cleanly during replay.
                 }
@@ -135,6 +145,7 @@ impl<V: Vfs> StorageManager<V> {
             replayed_batches,
             replayed_frames,
             replayed_merges,
+            replayed_drops,
             wal_truncated_bytes: wal_recovery.truncated_bytes,
         };
         Ok((Self { vfs, manifest, wal }, recovered))
@@ -178,15 +189,15 @@ impl<V: Vfs> StorageManager<V> {
         self.wal.append_record(WalRecordKind::FrameMerge, payload)
     }
 
-    /// Seals `assertions` into a new immutable `.axseg` segment, advances and persists `.axman`
-    /// with the latest `frames` and checkpoint LSN, and atomically rotates `.axwal`.
+    /// Seals `assertions` into a new immutable `.axseg` **v2** Archetype segment, advances
+    /// and persists `.axman` with the latest `frames` and checkpoint LSN, and rotates `.axwal`.
     pub fn seal_segment(
         &mut self,
         assertions: &[Assertion],
         frames: Vec<FrameDescriptor>,
     ) -> Result<u64, StorageError> {
         let seg_id = self.manifest.next_segment_id;
-        write_segment(&self.vfs, seg_id, assertions, DEFAULT_BLOCK_TARGET_ENTRIES)?;
+        write_segment_v2(&self.vfs, seg_id, assertions, DEFAULT_BLOCK_TARGET_ENTRIES)?;
 
         let checkpoint_lsn = self.wal.last_committed_lsn();
         let next_epoch = self.manifest.wal_epoch.checked_add(1).unwrap_or(1);
@@ -203,6 +214,59 @@ impl<V: Vfs> StorageManager<V> {
             .reset_after_checkpoint(next_epoch, checkpoint_lsn)?;
         self.manifest = next_manifest;
         Ok(seg_id)
+    }
+
+    /// Durably appends a `WalRecordKind::FrameDrop` record for an ephemeral frame.
+    pub fn commit_frame_drop(&mut self, fid: FrameId) -> Result<u64, StorageError> {
+        self.wal
+            .append_record(WalRecordKind::FrameDrop, fid.to_le_bytes().to_vec())
+    }
+
+    /// Atomically replaces all active segments with a single freshly compacted `.axseg` v2
+    /// segment holding `retained_assertions` (used by Axiom 10 `gc_compact`).
+    /// Returns `(new_segment_id, removed_segment_ids)`.
+    pub fn replace_segments(
+        &mut self,
+        retained_assertions: &[Assertion],
+        frames: Vec<FrameDescriptor>,
+    ) -> Result<(Option<u64>, Vec<u64>), StorageError> {
+        let old_segments = self.manifest.segments.clone();
+        let mut next_manifest = self.manifest.clone();
+        let new_seg_id = if retained_assertions.is_empty() {
+            next_manifest.segments.clear();
+            None
+        } else {
+            let seg_id = self.manifest.next_segment_id;
+            write_segment_v2(
+                &self.vfs,
+                seg_id,
+                retained_assertions,
+                DEFAULT_BLOCK_TARGET_ENTRIES,
+            )?;
+            next_manifest.next_segment_id = seg_id.checked_add(1).unwrap_or(seg_id + 1);
+            next_manifest.segments = vec![seg_id];
+            Some(seg_id)
+        };
+
+        let checkpoint_lsn = self.wal.last_committed_lsn();
+        let next_epoch = self.manifest.wal_epoch.checked_add(1).unwrap_or(1);
+        next_manifest.generation = next_manifest.generation.checked_add(1).unwrap_or(1);
+        next_manifest.checkpoint_lsn = checkpoint_lsn;
+        next_manifest.wal_epoch = next_epoch;
+        next_manifest.frames = frames;
+
+        write_manifest(&self.vfs, &next_manifest)?;
+        self.wal
+            .reset_after_checkpoint(next_epoch, checkpoint_lsn)?;
+
+        // Delete obsolete segment files strictly after the new manifest & WAL are durable.
+        for &old_id in &old_segments {
+            let _ = self.vfs.remove(&segment_filename(old_id));
+        }
+        let _ = self.vfs.sync_dir();
+
+        self.manifest = next_manifest;
+        Ok((new_seg_id, old_segments))
     }
 
     /// Loads and CRC32C-verifies an immutable `.axseg` segment by ID.

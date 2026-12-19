@@ -13,6 +13,8 @@ pub const WAL_HEADER_LEN: usize = 32;
 pub const SEGMENT_HEADER_MAGIC: [u8; 4] = *b"AXSG";
 pub const SEGMENT_FOOTER_MAGIC: [u8; 4] = *b"GSAX";
 pub const SEGMENT_FORMAT_VERSION: u16 = 1;
+pub const SEGMENT_FORMAT_VERSION_V2: u16 = 2;
+pub const SEG_FLAG_ARCHETYPE_PACKED: u16 = 1 << 0;
 pub const SEGMENT_HEADER_LEN: usize = 64;
 pub const SEGMENT_FOOTER_LEN: usize = 72;
 
@@ -100,6 +102,7 @@ pub enum WalRecordKind {
     FrameCreate = 2,
     FrameMerge = 3,
     CheckpointMarker = 4,
+    FrameDrop = 5,
 }
 
 impl WalRecordKind {
@@ -109,6 +112,7 @@ impl WalRecordKind {
             2 => Ok(Self::FrameCreate),
             3 => Ok(Self::FrameMerge),
             4 => Ok(Self::CheckpointMarker),
+            5 => Ok(Self::FrameDrop),
             other => Err(CodecError::InvalidTag {
                 context: "wal_record_kind",
                 tag: other,
@@ -222,9 +226,9 @@ impl SegmentHeader {
             });
         }
         let format_version = reader.read_u16_le()?;
-        if format_version != SEGMENT_FORMAT_VERSION {
+        if format_version != SEGMENT_FORMAT_VERSION && format_version != SEGMENT_FORMAT_VERSION_V2 {
             return Err(CodecError::UnsupportedVersion {
-                expected: SEGMENT_FORMAT_VERSION,
+                expected: SEGMENT_FORMAT_VERSION_V2,
                 found: format_version,
             });
         }
@@ -313,4 +317,89 @@ impl SegmentFooter {
             frontier_digest,
         })
     }
+}
+
+/// Discriminant for data blocks listed in a v2 `.axseg` `BlockDirectory`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BlockKind {
+    Raw = 1,
+    Archetype = 2,
+}
+
+impl BlockKind {
+    pub fn from_u8(tag: u8) -> Result<Self, CodecError> {
+        match tag {
+            1 => Ok(Self::Raw),
+            2 => Ok(Self::Archetype),
+            other => Err(CodecError::InvalidTag {
+                context: "block_kind",
+                tag: other,
+            }),
+        }
+    }
+}
+
+/// Single entry inside a v2 `.axseg` CRC32C-framed `BlockDirectory`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockDirEntry {
+    pub offset: u64,
+    pub len: u32,
+    pub kind: BlockKind,
+    pub entry_count: u32,
+}
+
+/// Encodes a v2 `.axseg` `BlockDirectory`:
+/// `dir_len: u32 | count: u32 | entries* | dir_crc32c: u32`.
+pub fn encode_block_directory(entries: &[BlockDirEntry]) -> Result<Vec<u8>, CodecError> {
+    let mut body = ByteWriter::new();
+    let count = u32::try_from(entries.len()).map_err(|_| CodecError::LengthOverflow)?;
+    body.write_u32_le(count);
+    for entry in entries {
+        body.write_u64_le(entry.offset);
+        body.write_u32_le(entry.len);
+        body.write_u8(entry.kind as u8);
+        body.write_u32_le(entry.entry_count);
+    }
+    let body_bytes = body.into_bytes();
+    let dir_len = u32::try_from(body_bytes.len()).map_err(|_| CodecError::LengthOverflow)?;
+    let crc = crc32c(&body_bytes);
+
+    let mut out = ByteWriter::with_capacity(8 + body_bytes.len());
+    out.write_u32_le(dir_len);
+    out.write_bytes(&body_bytes);
+    out.write_u32_le(crc);
+    Ok(out.into_bytes())
+}
+
+/// Decodes and CRC32C-verifies a v2 `.axseg` `BlockDirectory`.
+pub fn decode_block_directory(input: &[u8]) -> Result<(Vec<BlockDirEntry>, usize), CodecError> {
+    let mut reader = ByteReader::new(input);
+    let dir_len = reader.read_u32_le()? as usize;
+    let body_bytes = reader.read_slice(dir_len)?;
+    let stored_crc = reader.read_u32_le()?;
+    let computed_crc = crc32c(body_bytes);
+    if stored_crc != computed_crc {
+        return Err(CodecError::ChecksumMismatch {
+            expected: computed_crc,
+            found: stored_crc,
+        });
+    }
+    let mut body = ByteReader::new(body_bytes);
+    let count = body.read_u32_le()? as usize;
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let offset = body.read_u64_le()?;
+        let len = body.read_u32_le()?;
+        let kind = BlockKind::from_u8(body.read_u8()?)?;
+        let entry_count = body.read_u32_le()?;
+        entries.push(BlockDirEntry {
+            offset,
+            len,
+            kind,
+            entry_count,
+        });
+    }
+    body.finish_exact()?;
+    Ok((entries, reader.position()))
 }
