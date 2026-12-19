@@ -6,8 +6,10 @@ mod compact;
 mod inspect;
 mod profile;
 mod query;
+mod repl;
 mod serve;
 mod sim;
+mod sync;
 mod verify;
 
 use std::env;
@@ -23,7 +25,9 @@ fn print_usage() {
     eprintln!("  axiom blob put <dir> <file> [--db-id <label>]");
     eprintln!("  axiom blob get <dir> <sha256_hex> <out_file> [--db-id <label>]");
     eprintln!("  axiom query <dir> \"<AQL>\" [--db-id <label>]");
+    eprintln!("  axiom repl <dir> [--db-id <label>]");
     eprintln!("  axiom serve <dir> [--addr 127.0.0.1:7420] [--db-id <label>]");
+    eprintln!("  axiom sync <dir> <remote_addr> <frame> [--db-id <label>]");
     eprintln!("  axiom bench [--count <n>] [--mode mem|os]");
     eprintln!("  axiom sim [--seeds <n>] [--steps <n>]");
     eprintln!("  axiom --help");
@@ -133,6 +137,26 @@ fn run() -> Result<(), String> {
                 .ok_or_else(|| "usage: axiom query <dir> \"<AQL>\" [--db-id <label>]".to_owned())?;
             let db_id_label = parse_flag_value(&args[3..], "--db-id")?;
             query::run_query(dir, aql, db_id_label.as_deref())
+        }
+        "repl" => {
+            let dir = args
+                .get(1)
+                .ok_or_else(|| "usage: axiom repl <dir> [--db-id <label>]".to_owned())?;
+            let db_id_label = parse_flag_value(&args[2..], "--db-id")?;
+            repl::run_repl(dir, db_id_label.as_deref())
+        }
+        "sync" => {
+            let dir = args.get(1).ok_or_else(|| {
+                "usage: axiom sync <dir> <remote_addr> <frame> [--db-id <label>]".to_owned()
+            })?;
+            let remote = args.get(2).ok_or_else(|| {
+                "usage: axiom sync <dir> <remote_addr> <frame> [--db-id <label>]".to_owned()
+            })?;
+            let frame = args.get(3).ok_or_else(|| {
+                "usage: axiom sync <dir> <remote_addr> <frame> [--db-id <label>]".to_owned()
+            })?;
+            let db_id_label = parse_flag_value(&args[4..], "--db-id")?;
+            sync::run_sync(dir, remote, frame, db_id_label.as_deref())
         }
         "bench" => {
             let count = match parse_flag_value(&args[1..], "--count")? {
