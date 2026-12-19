@@ -1,6 +1,6 @@
 //! Continuous differential incremental views maintained as Z-sets (`row -> +multiplicity`)
-//! and refreshed in **O(Δ)** via `CausalBitmap::difference_iter` + exact telescoping
-//! semi-naive WCOJ evaluation.
+//! and refreshed in **O(Δ)** via `CausalBitmap::difference_iter`, incrementally cached
+//! [`PatternTuples`], and exact telescoping semi-naive WCOJ evaluation.
 
 use std::collections::BTreeMap;
 
@@ -10,12 +10,14 @@ use axiom_index::CausalBitmap;
 use axiom_storage::Vfs;
 
 use crate::error::QueryError;
-use crate::ir::{IrFrameExpr, IrHypergraphQuery, IrProjection, LogicalPlan, lower_to_ir};
+use crate::ir::{
+    IrFilter, IrFilterRhs, IrFrameExpr, IrHypergraphQuery, IrProjection, LogicalPlan, lower_to_ir,
+};
 use crate::parser::parse_aql;
 use crate::planner::plan_query;
 use crate::vectorized::ColumnBatch;
 use crate::wcoj::{
-    assertion_matches_constants, fetch_matching_assertions, wcoj_with_fixed_pattern,
+    PatternTuples, assertion_matches_constants, fetch_matching_assertions, wcoj_with_cached_tuples,
 };
 
 /// Net changes emitted by a single [`IncrementalView::refresh`] call.
@@ -32,11 +34,14 @@ pub struct IncrementalView {
     frame_id: FrameId,
     query: IrHypergraphQuery,
     var_order: Vec<String>,
+    pushed_filters: Vec<IrFilter>,
+    post_filters: Vec<IrFilter>,
     proj_indices: Vec<usize>,
     columns: Vec<String>,
     last_closure: CausalBitmap,
     last_superseded: CausalBitmap,
     active_by_pattern: Vec<BTreeMap<AssertionId, Assertion>>,
+    cached_tuples: Vec<PatternTuples>,
     rows: BTreeMap<Vec<Atom>, i64>,
 }
 
@@ -67,6 +72,8 @@ impl IncrementalView {
 
         let plan = plan_query(engine, &query)?;
         let var_order = plan.var_order;
+        let pushed_filters = plan.pushed_filters;
+        let post_filters = plan.post_filters;
         let proj_indices: Vec<usize> = proj_vars
             .iter()
             .map(|name| {
@@ -82,18 +89,26 @@ impl IncrementalView {
         let last_superseded = superseded_ref.clone();
 
         let mut active_by_pattern = Vec::with_capacity(query.patterns.len());
+        let mut cached_tuples = Vec::with_capacity(query.patterns.len());
         for pat in &query.patterns {
             let mut map = BTreeMap::new();
-            for a in fetch_matching_assertions(engine, &query.frame, pat)? {
-                map.insert(a.aid, a.clone());
+            let fetched = fetch_matching_assertions(engine, &query.frame, pat)?;
+            for a in &fetched {
+                map.insert(a.aid, (*a).clone());
             }
+            cached_tuples.push(PatternTuples::from_assertions(
+                fetched.into_iter(),
+                pat,
+                &var_order,
+                &pushed_filters,
+            ));
             active_by_pattern.push(map);
         }
 
-        let joined = crate::wcoj::execute_wcoj(engine, &query, &var_order, &plan.pushed_filters)?;
+        let joined = crate::wcoj::execute_wcoj(engine, &query, &var_order, &pushed_filters)?;
         let mut batches = ColumnBatch::from_rows(&var_order, &joined);
         for batch in &mut batches {
-            for f in &plan.post_filters {
+            for f in &post_filters {
                 batch.apply_filter(f);
             }
         }
@@ -109,10 +124,13 @@ impl IncrementalView {
             columns: proj_vars.clone(),
             query,
             var_order,
+            pushed_filters,
+            post_filters,
             proj_indices,
             last_closure,
             last_superseded,
             active_by_pattern,
+            cached_tuples,
             rows,
         })
     }
@@ -131,8 +149,8 @@ impl IncrementalView {
         &self.rows
     }
 
-    /// Refreshes this view strictly from causal bitmap deltas (`cur \ last`) using exact
-    /// telescoping semi-naive WCOJ evaluation — zero full-frame re-scan!
+    /// Refreshes this view strictly from causal bitmap deltas (`cur \ last`) using
+    /// incrementally maintained [`PatternTuples`] and exact telescoping semi-naive WCOJ.
     pub fn refresh<V: Vfs>(&mut self, engine: &AxiomEngine<V>) -> Result<ViewDelta, QueryError> {
         let (cur_closure, cur_superseded) = engine.frame_bitmaps(self.frame_id)?;
         let valid_at = engine.get_frame(self.frame_id).and_then(|f| f.valid_at);
@@ -192,89 +210,83 @@ impl IncrementalView {
             });
         }
 
-        let mut pushed_filters = Vec::new();
-        let mut post_filters = Vec::new();
-        for f in &self.query.filters {
-            match f.rhs {
-                crate::ir::IrFilterRhs::Const(_) => pushed_filters.push(f.clone()),
-                crate::ir::IrFilterRhs::Var(_) => post_filters.push(f.clone()),
-            }
-        }
-
         let p_count = self.query.patterns.len();
-        let mut ins_by_pat: Vec<Vec<Assertion>> = vec![Vec::new(); p_count];
-        let mut del_by_pat: Vec<Vec<Assertion>> = vec![Vec::new(); p_count];
-        for (p_idx, pat) in self.query.patterns.iter().enumerate() {
+        let mut net_delta: BTreeMap<Vec<Atom>, i64> = BTreeMap::new();
+
+        // Exact telescoping sum updated incrementally against `self.cached_tuples`:
+        //   new_0 × ... × new_{k-1} - old_0 × ... × old_{k-1}
+        // = Σ_p (new_0 × ... × new_{p-1} × (ins_p - del_p) × old_{p+1} × ... × old_{k-1})
+        for p_idx in 0..p_count {
+            let pat = &self.query.patterns[p_idx];
+            let mut ins_tuples = Vec::new();
+            let mut ins_raw = Vec::new();
             for a in &ins_assertions {
                 if assertion_matches_constants(a, pat) {
-                    ins_by_pat[p_idx].push(a.clone());
+                    let single =
+                        PatternTuples::from_single(a, pat, &self.var_order, &self.pushed_filters);
+                    if !single.counts.is_empty() {
+                        let raw = wcoj_with_cached_tuples(
+                            &self.cached_tuples,
+                            p_idx,
+                            &single,
+                            self.var_order.len(),
+                        );
+                        apply_delta_rows(
+                            &self.var_order,
+                            &self.proj_indices,
+                            &self.post_filters,
+                            &raw,
+                            1,
+                            &mut net_delta,
+                        );
+                        ins_tuples.push(single);
+                    }
+                    ins_raw.push(a.clone());
                 }
             }
+
+            let mut del_tuples = Vec::new();
+            let mut del_raw = Vec::new();
             for a in &del_assertions {
                 if assertion_matches_constants(a, pat)
                     && self.active_by_pattern[p_idx].contains_key(&a.aid)
                 {
-                    del_by_pat[p_idx].push(a.clone());
+                    let single =
+                        PatternTuples::from_single(a, pat, &self.var_order, &self.pushed_filters);
+                    if !single.counts.is_empty() {
+                        let raw = wcoj_with_cached_tuples(
+                            &self.cached_tuples,
+                            p_idx,
+                            &single,
+                            self.var_order.len(),
+                        );
+                        apply_delta_rows(
+                            &self.var_order,
+                            &self.proj_indices,
+                            &self.post_filters,
+                            &raw,
+                            -1,
+                            &mut net_delta,
+                        );
+                        del_tuples.push(single);
+                    }
+                    del_raw.push(a.clone());
                 }
             }
-        }
 
-        // Exact telescoping sum:
-        //   new_0 × ... × new_{k-1} - old_0 × ... × old_{k-1}
-        // = Σ_p (new_0 × ... × new_{p-1} × (ins_p - del_p) × old_{p+1} × ... × old_{k-1})
-        let mut working: Vec<Vec<Assertion>> = self
-            .active_by_pattern
-            .iter()
-            .map(|m| m.values().cloned().collect())
-            .collect();
-        let mut net_delta: BTreeMap<Vec<Atom>, i64> = BTreeMap::new();
-
-        for p_idx in 0..p_count {
-            for a in &ins_by_pat[p_idx] {
-                let raw = wcoj_with_fixed_pattern(
-                    &self.query.patterns,
-                    &self.var_order,
-                    &pushed_filters,
-                    p_idx,
-                    a,
-                    &working,
-                );
-                apply_delta_rows(
-                    &self.var_order,
-                    &self.proj_indices,
-                    &post_filters,
-                    &raw,
-                    1,
-                    &mut net_delta,
-                );
+            // Advance pattern p_idx from `old_p` to `new_p` incrementally in O(|delta|)!
+            for dt in &del_tuples {
+                self.cached_tuples[p_idx].remove_tuples(dt);
             }
-            for a in &del_by_pat[p_idx] {
-                let raw = wcoj_with_fixed_pattern(
-                    &self.query.patterns,
-                    &self.var_order,
-                    &pushed_filters,
-                    p_idx,
-                    a,
-                    &working,
-                );
-                apply_delta_rows(
-                    &self.var_order,
-                    &self.proj_indices,
-                    &post_filters,
-                    &raw,
-                    -1,
-                    &mut net_delta,
-                );
+            for it in &ins_tuples {
+                self.cached_tuples[p_idx].insert_tuples(it);
             }
-
-            // Advance pattern p_idx from `old_p` to `new_p` for subsequent telescoping terms.
-            for a in &del_by_pat[p_idx] {
+            for a in del_raw {
                 self.active_by_pattern[p_idx].remove(&a.aid);
             }
-            for a in &ins_by_pat[p_idx] {
-                self.active_by_pattern[p_idx].insert(a.aid, a.clone());
+            for a in ins_raw {
+                self.active_by_pattern[p_idx].insert(a.aid, a);
             }
-            working[p_idx] = self.active_by_pattern[p_idx].values().cloned().collect();
         }
 
         let mut inserted_rows = Vec::new();
@@ -312,7 +324,7 @@ impl IncrementalView {
 fn apply_delta_rows(
     var_order: &[String],
     proj_indices: &[usize],
-    post_filters: &[crate::ir::IrFilter],
+    post_filters: &[IrFilter],
     raw: &[Vec<Atom>],
     sign: i64,
     net_delta: &mut BTreeMap<Vec<Atom>, i64>,
@@ -323,7 +335,9 @@ fn apply_delta_rows(
     let mut batches = ColumnBatch::from_rows(var_order, raw);
     for batch in &mut batches {
         for f in post_filters {
-            batch.apply_filter(f);
+            if matches!(f.rhs, IrFilterRhs::Var(_)) {
+                batch.apply_filter(f);
+            }
         }
         for row in batch.project_rows(proj_indices) {
             *net_delta.entry(row).or_insert(0) += sign;

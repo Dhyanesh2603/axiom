@@ -7,6 +7,7 @@ pub mod error;
 
 pub use config::EngineConfig;
 pub use engine::{
-    AxiomEngine, DualStrataStats, FrameTxSnapshot, GcReport, TxCommitReceipt, TxWaveItem,
+    AxiomEngine, DualStrataStats, FrameTxSnapshot, GcReport, NearestMatch, TxCommitReceipt,
+    TxWaveItem,
 };
 pub use error::EngineError;

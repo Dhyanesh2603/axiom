@@ -11,6 +11,7 @@ pub mod identity;
 pub mod incidence;
 pub mod multi;
 pub mod slot;
+pub mod vector;
 
 pub use bitmap::{CausalBitmap, SeqId};
 pub use causal::CausalDagIndex;
@@ -18,3 +19,4 @@ pub use identity::IdentityIndex;
 pub use incidence::IncidenceIndex;
 pub use multi::MultiAxisIndex;
 pub use slot::SlotKeyIndex;
+pub use vector::{DistanceMetric, VectorEntry, VectorIndex};

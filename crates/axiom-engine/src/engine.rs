@@ -12,7 +12,7 @@ use axiom_core::{
     PolicyTable, RebaseReport, ResolutionPolicy, RoleId, SlotConflict, SlotKey, SlotKeySpec,
     SlotSchemaRegistry, TimelineEntry, ValidInterval, VisibilityScope, is_meta_kind,
 };
-use axiom_index::{CausalBitmap, MultiAxisIndex};
+use axiom_index::{CausalBitmap, DistanceMetric, MultiAxisIndex};
 use axiom_storage::{FrameDescriptor, OsVfs, RecoveredWalOp, StorageManager, Vfs};
 
 use crate::config::EngineConfig;
@@ -41,6 +41,14 @@ pub struct DualStrataStats {
     pub total_assertions: usize,
     pub live_frames: usize,
     pub pinned_frames: usize,
+}
+
+/// Result returned by Frame-aware nearest-neighbor embedding search ([`AxiomEngine::project_nearest`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NearestMatch {
+    pub aid: AssertionId,
+    pub entity: Option<Identity>,
+    pub score: f32,
 }
 
 /// Summary returned by Axiom 10 ephemeral-frame garbage collection ([`AxiomEngine::gc_compact`]).
@@ -2376,6 +2384,36 @@ impl<V: Vfs> AxiomEngine<V> {
             fields,
             active_assertions,
         })
+    }
+
+    /// **Frame-Aware Metric/Vector ANN Projection:** Returns up to `k` nearest-neighbor
+    /// `VecF32` embeddings visible inside `frame_id` (respecting branch isolation,
+    /// supersessions, and bitemporal `valid_at` cuts).
+    pub fn project_nearest(
+        &self,
+        frame_id: FrameId,
+        kind: KindId,
+        role: RoleId,
+        query: &[f32],
+        k: usize,
+        metric: DistanceMetric,
+    ) -> Result<Vec<NearestMatch>, EngineError> {
+        let valid_at = self
+            .frames
+            .get(&frame_id)
+            .ok_or(AxiomError::FrameNotFound(frame_id))?
+            .valid_at;
+        let cache = &self.frame_caches[&frame_id];
+        let matches = self
+            .index
+            .vector
+            .search_filtered(kind, role, query, k, metric, |aid| {
+                self.is_active_in_cache(aid, cache, valid_at)
+            });
+        Ok(matches
+            .into_iter()
+            .map(|(aid, entity, score)| NearestMatch { aid, entity, score })
+            .collect())
     }
 
     /// **Hypergraph Neighborhood Projection — O(1) bitmap visibility check!**

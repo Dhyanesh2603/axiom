@@ -9,14 +9,16 @@ use crate::causal::CausalDagIndex;
 use crate::identity::IdentityIndex;
 use crate::incidence::IncidenceIndex;
 use crate::slot::SlotKeyIndex;
+use crate::vector::VectorIndex;
 
-/// Unified v1 index bundle with idempotent insertion and exact recovery rebuild.
+/// Unified index bundle with idempotent insertion and exact recovery rebuild.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MultiAxisIndex {
     pub identity: IdentityIndex,
     pub incidence: IncidenceIndex,
     pub causal: CausalDagIndex,
     pub slot: SlotKeyIndex,
+    pub vector: VectorIndex,
     indexed_assertions: BTreeSet<AssertionId>,
 }
 
@@ -35,6 +37,7 @@ impl MultiAxisIndex {
         self.incidence.insert(assertion);
         self.causal.insert(assertion);
         self.slot.insert(assertion, registry);
+        self.vector.insert(assertion, registry.subject_role());
         true
     }
 

@@ -84,6 +84,30 @@ pub fn wcoj_with_fixed_pattern(
     run_leapfrog_join(&pattern_rows, var_order.len())
 }
 
+/// Executes WCOJ directly against incrementally cached [`PatternTuples`], replacing only
+/// `fixed_idx` with a single-assertion delta tuple set (zero full-pattern re-extraction!).
+pub fn wcoj_with_cached_tuples(
+    cached_patterns: &[PatternTuples],
+    fixed_idx: usize,
+    fixed_tuple: &PatternTuples,
+    var_count: usize,
+) -> Vec<Vec<Atom>> {
+    if fixed_tuple.counts.is_empty()
+        || cached_patterns
+            .iter()
+            .enumerate()
+            .any(|(i, p)| i != fixed_idx && p.counts.is_empty())
+    {
+        return Vec::new();
+    }
+    let refs: Vec<&PatternTuples> = cached_patterns
+        .iter()
+        .enumerate()
+        .map(|(i, p)| if i == fixed_idx { fixed_tuple } else { p })
+        .collect();
+    run_leapfrog_join_refs(&refs, var_count)
+}
+
 /// Fetches active assertions matching `pat`'s `kind` and constant role bindings under `frame`.
 pub fn fetch_matching_assertions<'a, V: Vfs>(
     engine: &'a AxiomEngine<V>,
@@ -207,11 +231,54 @@ pub fn assertion_matches_constants(a: &Assertion, pat: &IrPattern) -> bool {
 }
 
 /// Tuple projection of a single pattern onto the global variable order.
-struct PatternTuples {
+#[derive(Debug, Clone)]
+pub struct PatternTuples {
     /// Global variable indices in `var_order` bound by this pattern, sorted ascending.
-    var_positions: Vec<usize>,
+    pub var_positions: Vec<usize>,
     /// Multiplicity count per distinct projected value tuple.
-    counts: BTreeMap<Vec<Atom>, usize>,
+    pub counts: BTreeMap<Vec<Atom>, usize>,
+}
+
+impl PatternTuples {
+    /// Extracts a single-assertion [`PatternTuples`] projection matching `pat` and `local_filters`.
+    pub fn from_single(
+        assertion: &Assertion,
+        pat: &IrPattern,
+        var_order: &[String],
+        local_filters: &[IrFilter],
+    ) -> Self {
+        extract_pattern_tuples(std::iter::once(assertion), pat, var_order, local_filters)
+    }
+
+    /// Builds [`PatternTuples`] from an iterator of assertions matching `pat`.
+    pub fn from_assertions<'a>(
+        assertions: impl Iterator<Item = &'a Assertion>,
+        pat: &IrPattern,
+        var_order: &[String],
+        local_filters: &[IrFilter],
+    ) -> Self {
+        extract_pattern_tuples(assertions, pat, var_order, local_filters)
+    }
+
+    /// Incrementally merges `delta` tuple counts into this cached set.
+    pub fn insert_tuples(&mut self, delta: &PatternTuples) {
+        for (tuple, &mult) in &delta.counts {
+            *self.counts.entry(tuple.clone()).or_insert(0) += mult;
+        }
+    }
+
+    /// Incrementally decrements `delta` tuple counts from this cached set.
+    pub fn remove_tuples(&mut self, delta: &PatternTuples) {
+        for (tuple, &mult) in &delta.counts {
+            if let Some(cur) = self.counts.get_mut(tuple) {
+                if *cur <= mult {
+                    self.counts.remove(tuple);
+                } else {
+                    *cur -= mult;
+                }
+            }
+        }
+    }
 }
 
 fn extract_pattern_tuples<'a>(
@@ -334,6 +401,11 @@ struct PatternTrie {
 }
 
 fn run_leapfrog_join(pattern_rows: &[PatternTuples], var_count: usize) -> Vec<Vec<Atom>> {
+    let refs: Vec<&PatternTuples> = pattern_rows.iter().collect();
+    run_leapfrog_join_refs(&refs, var_count)
+}
+
+fn run_leapfrog_join_refs(pattern_rows: &[&PatternTuples], var_count: usize) -> Vec<Vec<Atom>> {
     if var_count == 0 || pattern_rows.iter().any(|p| p.counts.is_empty()) {
         return Vec::new();
     }
