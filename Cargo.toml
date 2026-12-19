@@ -11,6 +11,7 @@ members = [
     "crates/axiom-concurrency",
     "crates/axiom-query",
     "crates/axiom-net",
+    "crates/axiom-cluster",
 ]
 resolver = "2"
 

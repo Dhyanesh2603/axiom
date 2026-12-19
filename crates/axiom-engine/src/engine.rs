@@ -1192,6 +1192,39 @@ impl<V: Vfs> AxiomEngine<V> {
         Ok(new_fid)
     }
 
+    /// Creates a writable ephemeral frame anchored at an explicit causal frontier `cut`
+    /// (used by Merkle-DAG anti-entropy replication to stage missing assertions at the exact LCA).
+    pub fn fork_at_cut(
+        &mut self,
+        new_fid: FrameId,
+        cut: CausalFrontier,
+        policy: PolicyId,
+    ) -> Result<FrameId, EngineError> {
+        if self.frames.contains_key(&new_fid) {
+            return Err(EngineError::Core(AxiomError::DuplicateFrame(new_fid)));
+        }
+        for aid in cut.iter() {
+            if !self.index.causal.contains(*aid) {
+                return Err(EngineError::Core(AxiomError::AssertionNotFound(*aid)));
+            }
+        }
+        let frame = Frame {
+            fid: new_fid,
+            base: None,
+            cut,
+            overlay: BTreeSet::new(),
+            valid_at: None,
+            policy,
+            read_only: false,
+        };
+        let cache = build_frame_cache(&self.index, &frame);
+        let desc = FrameDescriptor::from_frame(&frame);
+        self.storage.commit_frame_create(&desc)?;
+        self.frames.insert(new_fid, frame);
+        self.frame_caches.insert(new_fid, cache);
+        Ok(new_fid)
+    }
+
     /// **Batch Fork (`fork_batch`):** Creates multiple child frames from `base_id`
     /// in one group-committed WAL append and one `sync_file()`.
     pub fn fork_batch(

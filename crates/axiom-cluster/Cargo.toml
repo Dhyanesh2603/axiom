@@ -1,0 +1,18 @@
+[package]
+name = "axiom-cluster"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Merkle-DAG causal frontier anti-entropy replication, Jump Consistent Hash sharding, and Jepsen partition tests for Axiom."
+
+[dependencies]
+axiom-core = { path = "../axiom-core" }
+axiom-codec = { path = "../axiom-codec" }
+axiom-storage = { path = "../axiom-storage" }
+axiom-index = { path = "../axiom-index" }
+axiom-engine = { path = "../axiom-engine" }
+
+[lints]
+workspace = true
