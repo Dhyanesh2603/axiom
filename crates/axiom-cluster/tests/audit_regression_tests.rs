@@ -96,3 +96,100 @@ fn replica_sync_handles_assertions_already_present_in_another_local_frame() {
     );
     srv.shutdown();
 }
+
+#[test]
+fn tcp_sync_exact_lca_avoids_false_strict_conflict_and_mesh_converges_4_hop_line() {
+    let k = KindId::from_label("doc:entry");
+    let r_sub = RoleId::from_label("subject");
+    let r_val = RoleId::from_label("val");
+    let actor = Identity::from_label("actor:lca");
+
+    let mut src_eng = AxiomEngine::open(
+        MemVfs::new(),
+        EngineConfig::new(Identity::from_label("db:lca-src")),
+    )
+    .unwrap();
+    let mut dst_eng = AxiomEngine::open(
+        MemVfs::new(),
+        EngineConfig::new(Identity::from_label("db:lca-dst")),
+    )
+    .unwrap();
+    let main = src_eng.main_frame();
+    src_eng.register_slot_key(k, axiom_core::SlotKeySpec::roles([r_sub]));
+    dst_eng.register_slot_key(k, axiom_core::SlotKeySpec::roles([r_sub]));
+
+    let t1 = src_eng.clock().tick(10);
+    let shared_x = Assertion::builder(
+        AssertionId::from_label("shared-x"),
+        k,
+        AssertionOp::Assert,
+        t1,
+        actor,
+    )
+    .bind(r_sub, Atom::utf8("s"))
+    .bind(r_val, Atom::utf8("v1"))
+    .build()
+    .unwrap();
+    src_eng.append(main, shared_x.clone()).unwrap();
+    dst_eng.append(main, shared_x).unwrap();
+
+    let t2 = src_eng.clock().tick(11);
+    let extra_z = Assertion::builder(
+        AssertionId::from_label("extra-z"),
+        k,
+        AssertionOp::Assert,
+        t2,
+        actor,
+    )
+    .bind(r_sub, Atom::utf8("other"))
+    .bind(r_val, Atom::utf8("vz"))
+    .build()
+    .unwrap();
+    src_eng.append(main, extra_z).unwrap();
+
+    let mut srv = AxiomServer::bind("127.0.0.1:0", ConcurrentAxiom::from_engine(src_eng)).unwrap();
+    sync_frame_over_tcp(&mut dst_eng, srv.local_addr(), main).unwrap();
+    assert!(
+        dst_eng
+            .get_assertion(AssertionId::from_label("extra-z"))
+            .is_some()
+    );
+    srv.shutdown();
+
+    let nodes: Vec<ReplicaNode<MemVfs>> = (0..4u32)
+        .map(|i| {
+            ReplicaNode::new(
+                i,
+                AxiomEngine::open(
+                    MemVfs::new(),
+                    EngineConfig::new(Identity::from_label(&format!("db:line-{i}"))),
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
+    let mut mesh = axiom_cluster::ClusterMesh::new(nodes);
+    mesh.partition(0, 2);
+    mesh.partition(0, 3);
+    mesh.partition(1, 3);
+    let t3 = mesh.nodes[3].engine.clock().tick(20);
+    let hop_a = Assertion::builder(
+        AssertionId::from_label("hop-3-to-0"),
+        k,
+        AssertionOp::Assert,
+        t3,
+        actor,
+    )
+    .bind(r_sub, Atom::utf8("hop"))
+    .bind(r_val, Atom::utf8("ok"))
+    .build()
+    .unwrap();
+    mesh.nodes[3].engine.append(main, hop_a).unwrap();
+    mesh.sync_all(main).unwrap();
+    assert!(
+        mesh.nodes[0]
+            .engine
+            .get_assertion(AssertionId::from_label("hop-3-to-0"))
+            .is_some()
+    );
+}

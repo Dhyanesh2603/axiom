@@ -198,28 +198,69 @@ where
 fn compute_score(entry: &VectorEntry, query: &[f32], q_norm: f32, metric: DistanceMetric) -> f32 {
     match metric {
         DistanceMetric::Cosine => {
-            if entry.norm == 0.0 || q_norm == 0.0 {
-                return 0.0;
+            if entry.norm == 0.0 || q_norm == 0.0 || !entry.norm.is_finite() || !q_norm.is_finite()
+            {
+                return -1.0;
             }
-            let dot: f32 = entry.vec.iter().zip(query).map(|(a, b)| a * b).sum();
-            dot / (entry.norm * q_norm)
+            let dot: f64 = entry
+                .vec
+                .iter()
+                .zip(query)
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum();
+            let norm_a: f64 = entry
+                .vec
+                .iter()
+                .map(|&a| f64::from(a) * f64::from(a))
+                .sum::<f64>()
+                .sqrt();
+            let norm_b: f64 = query
+                .iter()
+                .map(|&b| f64::from(b) * f64::from(b))
+                .sum::<f64>()
+                .sqrt();
+            if norm_a == 0.0 || norm_b == 0.0 || !norm_a.is_finite() || !norm_b.is_finite() {
+                return -1.0;
+            }
+            let score = dot / (norm_a * norm_b);
+            if score.is_finite() {
+                score as f32
+            } else {
+                -1.0
+            }
         }
-        DistanceMetric::Euclidean => entry
-            .vec
-            .iter()
-            .zip(query)
-            .map(|(a, b)| {
-                let d = a - b;
-                d * d
-            })
-            .sum::<f32>()
-            .sqrt(),
+        DistanceMetric::Euclidean => {
+            let d = entry
+                .vec
+                .iter()
+                .zip(query)
+                .map(|(&a, &b)| {
+                    let diff = f64::from(a) - f64::from(b);
+                    diff * diff
+                })
+                .sum::<f64>()
+                .sqrt();
+            if d.is_finite() {
+                d as f32
+            } else {
+                f32::INFINITY
+            }
+        }
     }
 }
 
 #[inline]
 fn l2_norm(v: &[f32]) -> f32 {
-    v.iter().map(|x| x * x).sum::<f32>().sqrt()
+    let n = v
+        .iter()
+        .map(|&x| f64::from(x) * f64::from(x))
+        .sum::<f64>()
+        .sqrt();
+    if n.is_finite() {
+        n as f32
+    } else {
+        f32::INFINITY
+    }
 }
 
 /// Deterministic 8-bit random-hyperplane LSH signature using a pure-Rust hash sign matrix.

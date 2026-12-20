@@ -162,12 +162,14 @@ impl ClusterMesh {
         a != b && !self.partitioned.contains(&pair)
     }
 
-    /// Runs bidirectional Merkle anti-entropy sync across every connected replica pair.
-    /// Executes two passes so transitive merge resolutions propagate identically to all nodes.
+    /// Runs bidirectional Merkle anti-entropy sync across every connected replica pair,
+    /// repeating until convergence (no assertions transferred and no resolutions created).
     pub fn sync_all(&mut self, frame_id: FrameId) -> Result<SyncReport, EngineError> {
         let n = self.nodes.len();
+        let max_passes = n.saturating_mul(2).max(2);
         let mut total = SyncReport::default();
-        for _pass in 0..2 {
+        for _pass in 0..max_passes {
+            let mut changed = false;
             for i in 0..n {
                 for j in 0..n {
                     if !self.can_communicate(i, j) {
@@ -180,10 +182,16 @@ impl ClusterMesh {
                         let (left, right) = self.nodes.split_at_mut(i);
                         sync_frames(&mut right[0], &left[j], frame_id)?
                     };
+                    if report.transferred_assertions > 0 || report.resolutions_created > 0 {
+                        changed = true;
+                    }
                     total.differing_buckets += report.differing_buckets;
                     total.transferred_assertions += report.transferred_assertions;
                     total.resolutions_created += report.resolutions_created;
                 }
+            }
+            if !changed {
+                break;
             }
         }
         Ok(total)

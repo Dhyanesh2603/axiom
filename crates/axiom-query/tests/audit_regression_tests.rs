@@ -336,3 +336,74 @@ fn decode_checkpoint_rejects_oversized_var_order_count() {
     full.extend_from_slice(&crc.to_le_bytes());
     assert!(IncrementalView::decode_checkpoint(&full).is_err());
 }
+
+#[test]
+fn incremental_view_rejects_order_limit_and_reconciles_across_reopen() {
+    let dir = std::env::temp_dir().join(format!(
+        "axiom-view-reopen-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db_id = Identity::from_label("db:view-reopen");
+    let aql = r#"FIND ?s, ?v WHERE (kind: "item", subject: ?s, val: ?v)"#;
+    let mut view;
+    {
+        let mut eng = AxiomEngine::open_path(&dir, EngineConfig::new(db_id)).unwrap();
+        let main = eng.main_frame();
+        assert!(
+            IncrementalView::create(
+                &eng,
+                r#"FIND ?s WHERE (kind: "item", subject: ?s) ORDER BY ?s"#
+            )
+            .is_err()
+        );
+        assert!(
+            IncrementalView::create(&eng, r#"FIND ?s WHERE (kind: "item", subject: ?s) LIMIT 1"#)
+                .is_err()
+        );
+        let t1 = eng.clock().tick(1);
+        eng.append(
+            main,
+            Assertion::builder(
+                AssertionId::from_label("vr1"),
+                KindId::from_label("item"),
+                AssertionOp::Assert,
+                t1,
+                Identity::from_label("actor:vr"),
+            )
+            .bind(RoleId::from_label("subject"), Atom::utf8("a"))
+            .bind(RoleId::from_label("val"), Atom::int64(10))
+            .build()
+            .unwrap(),
+        )
+        .unwrap();
+        view = IncrementalView::create(&eng, aql).unwrap();
+    }
+    // Reopen fresh engine (generation resets to 1, instance_id MUST differ!).
+    {
+        let mut eng = AxiomEngine::open_path(&dir, EngineConfig::new(db_id)).unwrap();
+        let main = eng.main_frame();
+        let t2 = eng.clock().tick(2);
+        eng.append(
+            main,
+            Assertion::builder(
+                AssertionId::from_label("vr2"),
+                KindId::from_label("item"),
+                AssertionOp::Assert,
+                t2,
+                Identity::from_label("actor:vr"),
+            )
+            .bind(RoleId::from_label("subject"), Atom::utf8("b"))
+            .bind(RoleId::from_label("val"), Atom::int64(20))
+            .build()
+            .unwrap(),
+        )
+        .unwrap();
+        view.refresh(&eng).unwrap();
+        assert_eq!(view.rows().len(), 2);
+        assert_eq!(view.zset().values().copied().sum::<i64>(), 2);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

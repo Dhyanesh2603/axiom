@@ -61,7 +61,9 @@ pub fn ids_in_buckets<V: Vfs>(
 ) -> Result<Vec<AssertionId>, EngineError> {
     let mut mask = 0u32;
     for &b in buckets {
-        mask |= 1u32 << (b & 31);
+        if b < MERKLE_BUCKETS {
+            mask |= 1u32 << b;
+        }
     }
     let (closure, _) = engine.frame_bitmaps(fid)?;
     let mut out = Vec::new();

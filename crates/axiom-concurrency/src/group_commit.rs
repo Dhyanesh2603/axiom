@@ -98,21 +98,36 @@ impl<V: Vfs + Send + Sync + 'static> GroupCommitter<V> {
                 if !self.armed {
                     return;
                 }
+                let panic_err = || {
+                    Err(EngineError::Storage(
+                        axiom_storage::StorageError::InjectedFault(
+                            "group commit leader panicked".to_owned(),
+                        ),
+                    ))
+                };
                 for reply in self.pending_replies.drain(..) {
                     let (lock, cvar) = &*reply;
                     if let Ok(mut slot) = lock.lock()
                         && slot.is_none()
                     {
-                        *slot = Some(Err(EngineError::Storage(
-                            axiom_storage::StorageError::InjectedFault(
-                                "group commit leader panicked".to_owned(),
-                            ),
-                        )));
+                        *slot = Some(panic_err());
                         cvar.notify_one();
                     }
                 }
-                if let Ok(mut q) = self.queue.lock() {
+                let queued: Vec<TxResultSlot> = if let Ok(mut q) = self.queue.lock() {
                     q.leader_active = false;
+                    q.pending.drain(..).map(|p| p.reply).collect()
+                } else {
+                    Vec::new()
+                };
+                for reply in queued {
+                    let (lock, cvar) = &*reply;
+                    if let Ok(mut slot) = lock.lock()
+                        && slot.is_none()
+                    {
+                        *slot = Some(panic_err());
+                        cvar.notify_one();
+                    }
                 }
             }
         }
@@ -147,26 +162,8 @@ impl<V: Vfs + Send + Sync + 'static> GroupCommitter<V> {
                 engine.commit_tx_wave(items)
             };
 
-            let mut committed = 0u64;
-            let mut aborted = 0u64;
-            let ready_replies = std::mem::take(&mut reset.pending_replies);
-            for (reply, outcome) in ready_replies.into_iter().zip(outcomes) {
-                if outcome.is_ok() {
-                    committed += 1;
-                } else {
-                    aborted += 1;
-                }
-                let (lock, cvar) = &*reply;
-                let mut slot = lock.lock().expect("tx reply lock");
-                *slot = Some(outcome);
-                cvar.notify_one();
-            }
-
-            // Retire a lightweight epoch marker and reclaim any expired garbage.
-            self.ebr.retire(committed);
-            let _ = self.ebr.try_reclaim();
-
-            reset.armed = false;
+            let committed = outcomes.iter().filter(|r| r.is_ok()).count() as u64;
+            let aborted = outcomes.len() as u64 - committed;
             {
                 let mut q = self.queue.lock().expect("group commit lock");
                 q.stats.total_waves += 1;
@@ -176,6 +173,27 @@ impl<V: Vfs + Send + Sync + 'static> GroupCommitter<V> {
                     q.stats.total_fsyncs += 1;
                 }
                 q.stats.max_wave_size = q.stats.max_wave_size.max(wave_len);
+            }
+
+            // Write & notify each waiter while unnotified entries remain in `reset.pending_replies`
+            // so a panic mid-loop still wakes all remaining waiters via Drop.
+            for (idx, outcome) in outcomes.into_iter().enumerate() {
+                if let Some(reply) = reset.pending_replies.get(idx) {
+                    let (lock, cvar) = &**reply;
+                    let mut slot = lock.lock().expect("tx reply lock");
+                    *slot = Some(outcome);
+                    cvar.notify_one();
+                }
+            }
+            reset.pending_replies.clear();
+
+            // Retire a lightweight epoch marker and reclaim any expired garbage.
+            self.ebr.retire(committed);
+            let _ = self.ebr.try_reclaim();
+
+            reset.armed = false;
+            {
+                let mut q = self.queue.lock().expect("group commit lock");
                 if q.pending.is_empty() {
                     q.leader_active = false;
                     return;

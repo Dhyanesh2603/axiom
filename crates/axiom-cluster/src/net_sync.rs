@@ -58,6 +58,7 @@ pub fn sync_frame_over_tcp<V: Vfs>(
     let fetched = client
         .fetch_bucket_assertions(frame_id, bucket_mask)
         .map_err(|e| format!("fetch buckets: {e}"))?;
+    let fetched_ids: BTreeSet<AssertionId> = fetched.iter().map(|a| a.aid).collect();
     let missing: Vec<Assertion> = fetched
         .into_iter()
         .filter(|a| !local_ids.contains(&a.aid))
@@ -81,10 +82,18 @@ pub fn sync_frame_over_tcp<V: Vfs>(
     genuinely_new.sort_by_key(|a| (a.t_assert, a.aid));
     let transferred_assertions = genuinely_new.len();
 
-    // Build exact local ancestor cut needed by the imported batch without shipping all remote IDs.
-    // Fold already-local assertions from other frames into the cut so we inherit them without
+    // Compute the exact `local_ids ∩ remote_ids` LCA set with zero extra RPCs:
+    // - Matching buckets (`bucket_mask & (1 << b) == 0`) are identical between local & remote.
+    // - Differing buckets are intersected directly against `fetched_ids`.
+    // Fold `already_local_ids` (present in other local frames) so we inherit them without
     // triggering DuplicateAssertion on append_batch.
     let mut lca_seeds: BTreeSet<AssertionId> = already_local_ids;
+    for &aid in &local_ids {
+        let bucket = axiom_net::merkle_bucket_of(aid);
+        if (bucket_mask & (1u32 << bucket)) == 0 || fetched_ids.contains(&aid) {
+            lca_seeds.insert(aid);
+        }
+    }
     for a in &genuinely_new {
         for &p in a.supersedes.iter().chain(a.causes.iter()) {
             if local_ids.contains(&p) || local.get_assertion(p).is_some() {

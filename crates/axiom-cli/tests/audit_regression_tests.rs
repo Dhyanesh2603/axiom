@@ -126,6 +126,54 @@ fn verify_and_inspect_are_readonly_and_fail_on_wal_or_blob_corruption() {
 }
 
 #[test]
+fn verify_is_strictly_readonly_query_rejects_missing_dir_and_unknown_flags_fail() {
+    let dir = temp_dir("verify-ro");
+    {
+        let _engine =
+            AxiomEngine::open_path(&dir, EngineConfig::new(Identity::from_label("db:vro")))
+                .unwrap();
+    }
+    let wal_path = dir.join(WAL_FILENAME);
+    let tmp_path = dir.join("leftover.tmp");
+    let _ = fs::remove_file(&wal_path);
+    fs::write(&tmp_path, b"keep-me").unwrap();
+
+    let out = Command::new(AXIOM_BIN)
+        .args(["verify", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!wal_path.exists(), "verify must NOT create missing WAL");
+    assert!(tmp_path.exists(), "verify must NOT delete .tmp files");
+
+    let ghost = temp_dir("query-ghost");
+    let q_out = Command::new(AXIOM_BIN)
+        .args([
+            "query",
+            ghost.to_str().unwrap(),
+            r#"FIND ?x WHERE (kind: "k", subject: ?x)"#,
+            "--db-id",
+            "db:nope",
+        ])
+        .output()
+        .unwrap();
+    assert!(!q_out.status.success());
+    assert!(!ghost.exists(), "query --db-id must NOT create missing dir");
+
+    let flag_out = Command::new(AXIOM_BIN)
+        .args(["studio", dir.to_str().unwrap(), "--demp"])
+        .output()
+        .unwrap();
+    assert!(!flag_out.status.success(), "unknown flag --demp must fail");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn inspect_does_not_create_missing_wal_file() {
     let dir = temp_dir("inspect-nowal");
     {

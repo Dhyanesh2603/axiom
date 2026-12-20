@@ -100,6 +100,12 @@ impl SimSchema {
 
 /// Executes a single seeded deterministic simulation with fault injection and oracle checks.
 pub fn run_simulation(config: SimConfig) -> Result<SimStats, String> {
+    if config.entity_count == 0 {
+        return Err("SimConfig.entity_count must be > 0".to_owned());
+    }
+    if config.max_frames == 0 {
+        return Err("SimConfig.max_frames must be > 0".to_owned());
+    }
     let mut rng = SimRng::new(config.seed);
     let mut stats = SimStats {
         seed: config.seed,
@@ -395,7 +401,7 @@ pub fn run_simulation(config: SimConfig) -> Result<SimStats, String> {
             {
                 stats.seals += 1;
             }
-        } else if rng.gen_bool(config.torn_tail_rate_pct, 100) || vfs.exists(WAL_FILENAME) {
+        } else if rng.gen_bool(config.torn_tail_rate_pct, 100) && vfs.exists(WAL_FILENAME) {
             // Inject torn partial garbage bytes at the WAL tail and reopen cleanly.
             let garbage_len = 1 + rng.gen_range(16);
             let garbage: Vec<u8> = (0..garbage_len).map(|_| rng.next_u64() as u8).collect();

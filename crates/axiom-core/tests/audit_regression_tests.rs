@@ -74,3 +74,95 @@ fn lattice_merge_detects_extra_non_slot_role_absent_from_first_assertion() {
         "expected InvalidLatticeMerge, got {err:?}"
     );
 }
+
+#[test]
+fn merge_preserves_disjoint_valid_time_claim_and_set_frame_policy_blocks_pinned() {
+    let mut fabric = MemoryFabric::new();
+    let mut clk = HlcClock::new(1);
+    let main = fabric.main_frame();
+    let k = KindId::from_label("emp:role");
+    let r_sub = RoleId::from_label("subject");
+    let r_val = RoleId::from_label("val");
+    let actor = Identity::from_label("actor:m2");
+    fabric.slots.register(k, SlotKeySpec::roles([r_sub]));
+
+    let lww = PolicyId::from_label("pol:lww");
+    fabric.policies.define(lww, ResolutionPolicy::LastWriteWins);
+    fabric.set_frame_policy(main, lww).unwrap();
+
+    let branch = FrameId::from_label("frame:b2");
+    fabric.fork(main, branch).unwrap();
+
+    let t1 = clk.tick(10);
+    fabric
+        .append(
+            main,
+            Assertion::builder(
+                AssertionId::from_label("t1"),
+                k,
+                AssertionOp::Assert,
+                t1,
+                actor,
+            )
+            .bind(r_sub, Atom::reference(Identity::from_label("E1")))
+            .bind(r_val, Atom::utf8("overlap-old"))
+            .valid_interval(axiom_core::ValidInterval::new(100, 200).unwrap())
+            .build()
+            .unwrap(),
+        )
+        .unwrap();
+    let t2 = clk.tick(11);
+    fabric
+        .append(
+            main,
+            Assertion::builder(
+                AssertionId::from_label("t2"),
+                k,
+                AssertionOp::Assert,
+                t2,
+                actor,
+            )
+            .bind(r_sub, Atom::reference(Identity::from_label("E1")))
+            .bind(r_val, Atom::utf8("disjoint-keep"))
+            .valid_interval(axiom_core::ValidInterval::new(500, 600).unwrap())
+            .build()
+            .unwrap(),
+        )
+        .unwrap();
+    let s1 = clk.tick(12);
+    fabric
+        .append(
+            branch,
+            Assertion::builder(
+                AssertionId::from_label("s1"),
+                k,
+                AssertionOp::Assert,
+                s1,
+                actor,
+            )
+            .bind(r_sub, Atom::reference(Identity::from_label("E1")))
+            .bind(r_val, Atom::utf8("overlap-new"))
+            .valid_interval(axiom_core::ValidInterval::new(150, 250).unwrap())
+            .build()
+            .unwrap(),
+        )
+        .unwrap();
+
+    fabric.merge(main, branch, actor, &mut clk).unwrap();
+    let doc = fabric
+        .project_document(main, Identity::from_label("E1"))
+        .unwrap();
+    let vals = doc.fields.get(&(k, r_val)).unwrap();
+    assert!(
+        vals.contains(&Atom::utf8("disjoint-keep")),
+        "disjoint [500, 600) assertion must survive LWW merge of [100,200) vs [150,250): {vals:?}"
+    );
+    assert!(vals.contains(&Atom::utf8("overlap-new")));
+
+    let pinned = FrameId::from_label("frame:pinned");
+    fabric.pin(main, pinned, None, None).unwrap();
+    assert!(matches!(
+        fabric.set_frame_policy(pinned, lww),
+        Err(AxiomError::ReadOnlyPinnedFrame(_))
+    ));
+}

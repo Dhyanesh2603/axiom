@@ -36,7 +36,7 @@ fn deep_multi_segment_branch_stress() {
         cfg.auto_seal_threshold = Some(10);
         let stats = run_simulation(cfg).unwrap_or_else(|err| panic!("deep sim failed: {err}"));
         assert_eq!(stats.steps_executed, 250);
-        assert!(stats.oracle_checks >= 16);
+        assert!(stats.oracle_checks >= 12);
     }
 }
 

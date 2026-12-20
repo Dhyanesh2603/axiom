@@ -223,6 +223,9 @@ fn encode_utf8_column(values: &[&str], out: &mut ByteWriter) {
     }
 }
 
+const MAX_ARCHETYPE_CELLS: usize = 4_000_000;
+const MAX_ARCHETYPE_DECODED_BYTES: usize = 64 * 1024 * 1024;
+
 fn decode_utf8_column(
     reader: &mut ByteReader<'_>,
     count: usize,
@@ -258,10 +261,18 @@ fn decode_utf8_column(
             }
             reader.checked_capacity(count, 1)?;
             let mut out = Vec::with_capacity(count);
+            let mut decoded_bytes = 0usize;
             for _ in 0..count {
                 let idx = usize::try_from(reader.read_uvarint()?)
                     .map_err(|_| CodecError::LengthOverflow)?;
-                out.push(dict.get(idx).ok_or(CodecError::LengthOverflow)?.clone());
+                let entry = dict.get(idx).ok_or(CodecError::LengthOverflow)?;
+                decoded_bytes = decoded_bytes
+                    .checked_add(entry.len())
+                    .ok_or(CodecError::LengthOverflow)?;
+                if decoded_bytes > MAX_ARCHETYPE_DECODED_BYTES {
+                    return Err(CodecError::LengthOverflow);
+                }
+                out.push(entry.clone());
             }
             Ok(out)
         }
@@ -296,12 +307,21 @@ fn decode_sparse_edges(
     let mut out = vec![BTreeSet::new(); count];
     let present_count =
         usize::try_from(reader.read_uvarint()?).map_err(|_| CodecError::LengthOverflow)?;
+    let mut prev_row: Option<usize> = None;
     for _ in 0..present_count {
         let row_idx =
             usize::try_from(reader.read_uvarint()?).map_err(|_| CodecError::LengthOverflow)?;
         if row_idx >= count {
             return Err(CodecError::LengthOverflow);
         }
+        if let Some(p_row) = prev_row
+            && row_idx <= p_row
+        {
+            return Err(CodecError::NonCanonicalOrder {
+                context: "archetype_sparse_edges",
+            });
+        }
+        prev_row = Some(row_idx);
         let edge_len =
             usize::try_from(reader.read_uvarint()?).map_err(|_| CodecError::LengthOverflow)?;
         let mut prev: Option<AssertionId> = None;
@@ -623,6 +643,12 @@ pub fn decode_archetype_block(
     let role_count =
         usize::try_from(body.read_uvarint()?).map_err(|_| CodecError::LengthOverflow)?;
     body.checked_capacity(role_count, 5)?;
+    let total_cells = role_count
+        .checked_mul(count)
+        .ok_or(CodecError::LengthOverflow)?;
+    if total_cells > MAX_ARCHETYPE_CELLS {
+        return Err(CodecError::LengthOverflow);
+    }
     let mut roles = Vec::with_capacity(role_count);
     let mut tags = Vec::with_capacity(role_count);
     let mut prev_sym: Option<u32> = None;

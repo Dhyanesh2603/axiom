@@ -110,23 +110,32 @@ impl<V: Vfs + Send + Sync + 'static> Transaction<V> {
 
         let mut fields: BTreeMap<(KindId, RoleId), Vec<Atom>> = if has_override {
             let mut rebuilt: BTreeMap<(KindId, RoleId), Vec<Atom>> = BTreeMap::new();
+            let mut missing_base = false;
             for &aid in &active_base {
-                if let Some(a) = lookup(aid) {
-                    if a.op != AssertionOp::Assert || !a.references_identity(entity) {
+                let Some(a) = lookup(aid) else {
+                    missing_base = true;
+                    break;
+                };
+                if a.op != AssertionOp::Assert || !a.references_identity(entity) {
+                    continue;
+                }
+                for (role, atom) in &a.bindings {
+                    if *role == subject_role && atom.as_ref_id() == Some(entity) {
                         continue;
                     }
-                    for (role, atom) in &a.bindings {
-                        if *role == subject_role && atom.as_ref_id() == Some(entity) {
-                            continue;
-                        }
-                        rebuilt
-                            .entry((a.kind, *role))
-                            .or_default()
-                            .push(atom.clone());
-                    }
+                    rebuilt
+                        .entry((a.kind, *role))
+                        .or_default()
+                        .push(atom.clone());
                 }
             }
-            rebuilt
+            if missing_base {
+                // Without full base assertion lookup, preserve existing base fields rather than
+                // silently wiping untouched fields.
+                base_projection.fields.clone()
+            } else {
+                rebuilt
+            }
         } else {
             base_projection.fields.clone()
         };
@@ -136,6 +145,11 @@ impl<V: Vfs + Send + Sync + 'static> Transaction<V> {
             if assertion.op != AssertionOp::Assert
                 || superseded_by_staged.contains(&assertion.aid)
                 || !assertion.references_identity(entity)
+            {
+                continue;
+            }
+            if let Some(t) = self.snapshot.valid_at
+                && !assertion.t_valid.contains(t)
             {
                 continue;
             }

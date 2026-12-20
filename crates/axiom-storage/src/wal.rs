@@ -26,6 +26,7 @@ pub struct Wal<V: Vfs> {
     db_id: Identity,
     wal_epoch: u32,
     next_lsn: u64,
+    poisoned: bool,
 }
 
 impl<V: Vfs> Wal<V> {
@@ -51,6 +52,7 @@ impl<V: Vfs> Wal<V> {
                 db_id,
                 wal_epoch: default_epoch,
                 next_lsn: min_next_lsn.max(1),
+                poisoned: false,
             };
             let recovery = WalRecovery {
                 header,
@@ -110,6 +112,7 @@ impl<V: Vfs> Wal<V> {
             db_id,
             wal_epoch: header.wal_epoch,
             next_lsn,
+            poisoned: false,
         };
         let recovery = WalRecovery {
             header,
@@ -189,11 +192,27 @@ impl<V: Vfs> Wal<V> {
         Ok(lsns[0])
     }
 
+    /// Wraps an already-inspected read-only WAL handle that forbids all mutations.
+    pub fn from_readonly(vfs: V, db_id: Identity, wal_epoch: u32, next_lsn: u64) -> Self {
+        Self {
+            vfs,
+            db_id,
+            wal_epoch,
+            next_lsn,
+            poisoned: true,
+        }
+    }
+
     /// Group-commit: appends multiple records in one buffer write and one `sync_file()`.
     pub fn append_batch(
         &mut self,
         entries: Vec<(WalRecordKind, Vec<u8>)>,
     ) -> Result<Vec<u64>, StorageError> {
+        if self.poisoned {
+            return Err(StorageError::CorruptWal(
+                "WAL handle is poisoned or read-only; reopen store to recover".to_owned(),
+            ));
+        }
         if entries.is_empty() {
             return Ok(Vec::new());
         }
@@ -216,8 +235,14 @@ impl<V: Vfs> Wal<V> {
                 .ok_or_else(|| StorageError::CorruptWal("LSN u64 overflow".to_owned()))?;
         }
 
-        self.vfs.append(WAL_FILENAME, &buf)?;
-        self.vfs.sync_file(WAL_FILENAME)?;
+        if let Err(e) = self.vfs.append(WAL_FILENAME, &buf) {
+            self.poisoned = true;
+            return Err(e);
+        }
+        if let Err(e) = self.vfs.sync_file(WAL_FILENAME) {
+            self.poisoned = true;
+            return Err(e);
+        }
         self.next_lsn = candidate_lsn;
         Ok(assigned_lsns)
     }
@@ -229,9 +254,16 @@ impl<V: Vfs> Wal<V> {
         new_epoch: u32,
         checkpoint_lsn: u64,
     ) -> Result<(), StorageError> {
+        if self.poisoned {
+            return Err(StorageError::CorruptWal(
+                "WAL handle is poisoned or read-only; reopen store to recover".to_owned(),
+            ));
+        }
         let header = WalHeader::new(self.db_id, new_epoch);
         let mut initial = header.encode().to_vec();
-        let marker_lsn = checkpoint_lsn.checked_add(1).unwrap_or(1);
+        let marker_lsn = checkpoint_lsn
+            .checked_add(1)
+            .ok_or_else(|| StorageError::CorruptWal("checkpoint LSN u64 overflow".to_owned()))?;
         let marker = WalRecord {
             kind: WalRecordKind::CheckpointMarker,
             lsn: marker_lsn,
@@ -242,10 +274,11 @@ impl<V: Vfs> Wal<V> {
         self.vfs.write_all(WAL_TMP_FILENAME, &initial)?;
         self.vfs.sync_file(WAL_TMP_FILENAME)?;
         self.vfs.rename(WAL_TMP_FILENAME, WAL_FILENAME)?;
-        self.vfs.sync_dir()?;
-
+        // Commit in-memory epoch/next_lsn immediately after rename succeeds so a subsequent
+        // sync_dir error cannot cause duplicate LSN assignments on the already-rotated WAL.
         self.wal_epoch = new_epoch;
         self.next_lsn = marker_lsn.saturating_add(1);
+        self.vfs.sync_dir()?;
         Ok(())
     }
 }

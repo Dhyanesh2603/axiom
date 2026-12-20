@@ -132,7 +132,9 @@ impl AssertionBuilder {
     ///
     /// Defaults `t_valid` to `[t_assert.physical_ms as i64, +inf)` when omitted.
     pub fn build(self) -> Result<Assertion, AxiomError> {
-        let default_start = i64::try_from(self.t_assert.physical_ms).unwrap_or(i64::MAX - 1);
+        let default_start = i64::try_from(self.t_assert.physical_ms)
+            .unwrap_or(i64::MAX - 1)
+            .min(i64::MAX - 1);
         let t_valid = match self.t_valid {
             Some(interval) => interval,
             None => ValidInterval::from(default_start)?,

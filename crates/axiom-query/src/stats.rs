@@ -34,13 +34,13 @@ pub fn estimate_query_stats<V: Vfs>(
     let frame_active_estimate = match &query.frame {
         IrFrameExpr::Named(fid) | IrFrameExpr::At { frame: fid, .. } => {
             let (closure, superseded) = engine.frame_bitmaps(*fid)?;
-            closure.len().saturating_sub(superseded.len())
+            closure.difference_iter(superseded).count()
         }
         IrFrameExpr::Overlay(fids) => {
             let mut sum = 0usize;
             for fid in fids {
                 let (closure, superseded) = engine.frame_bitmaps(*fid)?;
-                sum = sum.saturating_add(closure.len().saturating_sub(superseded.len()));
+                sum = sum.saturating_add(closure.difference_iter(superseded).count());
             }
             sum
         }
@@ -48,7 +48,13 @@ pub fn estimate_query_stats<V: Vfs>(
 
     let mut patterns = Vec::with_capacity(query.patterns.len());
     for (idx, pat) in query.patterns.iter().enumerate() {
-        patterns.push(estimate_pattern(engine, idx, pat, frame_active_estimate));
+        patterns.push(estimate_pattern(
+            engine,
+            idx,
+            pat,
+            &query.frame,
+            frame_active_estimate,
+        ));
     }
 
     let var_order = choose_var_order(&query.patterns, &patterns, &query.all_vars);
@@ -63,6 +69,7 @@ fn estimate_pattern<V: Vfs>(
     engine: &AxiomEngine<V>,
     pattern_idx: usize,
     pat: &IrPattern,
+    frame: &IrFrameExpr,
     frame_active_estimate: usize,
 ) -> PatternStats {
     let mut best_const: Option<(RoleId, usize)> = None;
@@ -78,7 +85,28 @@ fn estimate_pattern<V: Vfs>(
     }
     let estimated_rows = match best_const {
         Some((_, bucket)) => bucket,
-        None => frame_active_estimate.max(1),
+        None => match frame {
+            IrFrameExpr::Named(fid) | IrFrameExpr::At { frame: fid, .. } => {
+                if let Ok((closure, superseded)) = engine.frame_bitmaps(*fid) {
+                    closure
+                        .difference_iter(superseded)
+                        .filter(|&seq| {
+                            engine
+                                .index()
+                                .causal
+                                .aid_of(seq)
+                                .and_then(|aid| engine.get_assertion(aid))
+                                .is_some_and(|a| {
+                                    a.op == axiom_core::AssertionOp::Assert && a.kind == pat.kind
+                                })
+                        })
+                        .count()
+                } else {
+                    frame_active_estimate.max(1)
+                }
+            }
+            IrFrameExpr::Overlay(_) => frame_active_estimate.max(1),
+        },
     };
     PatternStats {
         pattern_idx,

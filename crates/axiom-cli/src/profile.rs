@@ -1,20 +1,34 @@
 //! `axiom profile <dir> [--db-id <label>]` — engine, strata, cache, segment, and vector profiler.
 
+use std::path::Path;
+
 use axiom_core::Identity;
 use axiom_engine::{AxiomEngine, EngineConfig};
 use axiom_storage::{OsVfs, Vfs, load_latest_manifest, read_segment, segment_filename};
 
 pub fn run_profile(dir: &str, db_id_label: Option<&str>) -> Result<(), String> {
+    if !Path::new(dir).is_dir() {
+        return Err(format!("directory not found: '{dir}'"));
+    }
     let vfs = OsVfs::open(dir).map_err(|e| format!("open dir '{dir}': {e}"))?;
     let manifest = load_latest_manifest(&vfs)
         .map_err(|e| format!("read manifest: {e}"))?
         .ok_or_else(|| format!("no valid manifest found in '{dir}'"))?;
     let db_id = match db_id_label {
-        Some(label) => Identity::from_label(label),
+        Some(label) => {
+            let expected = Identity::from_label(label);
+            if manifest.db_id != expected {
+                return Err(format!(
+                    "db_id mismatch: expected {expected}, found {}",
+                    manifest.db_id
+                ));
+            }
+            expected
+        }
         None => manifest.db_id,
     };
 
-    let engine = AxiomEngine::open(vfs.clone(), EngineConfig::new(db_id))
+    let engine = AxiomEngine::open_readonly(vfs.clone(), EngineConfig::new(db_id))
         .map_err(|e| format!("open engine: {e}"))?;
     let ds = engine.dual_strata_stats();
     let cs = engine.cache_stats();

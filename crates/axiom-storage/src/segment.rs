@@ -292,15 +292,44 @@ pub fn read_segment<V: Vfs>(vfs: &V, segment_id: u64) -> Result<LoadedSegment, S
                 reason: "unexpected trailing bytes after BlockDirectory".to_owned(),
             });
         }
+        let mut ordered_ranges: Vec<(usize, usize)> = Vec::with_capacity(parsed_dir.len());
+        let mut seen_aids = BTreeSet::new();
         for entry in &parsed_dir {
-            let start = entry.offset as usize;
-            let end = start.saturating_add(entry.len as usize);
+            let start =
+                usize::try_from(entry.offset).map_err(|_| StorageError::CorruptSegment {
+                    segment_id,
+                    reason: "block directory offset overflow".to_owned(),
+                })?;
+            let end = start.checked_add(entry.len as usize).ok_or_else(|| {
+                StorageError::CorruptSegment {
+                    segment_id,
+                    reason: "block directory end overflow".to_owned(),
+                }
+            })?;
             if start < SEGMENT_HEADER_LEN || end > dir_offset {
                 return Err(StorageError::CorruptSegment {
                     segment_id,
                     reason: format!("block directory range {start}..{end} out of bounds"),
                 });
             }
+            ordered_ranges.push((start, end));
+        }
+        ordered_ranges.sort_unstable();
+        let mut prev_end = SEGMENT_HEADER_LEN;
+        for &(start, end) in &ordered_ranges {
+            if start < prev_end {
+                return Err(StorageError::CorruptSegment {
+                    segment_id,
+                    reason: format!(
+                        "overlapping block directory range {start}..{end} (prev_end={prev_end})"
+                    ),
+                });
+            }
+            prev_end = end;
+        }
+        for entry in &parsed_dir {
+            let start = usize::try_from(entry.offset).expect("validated above");
+            let end = start + entry.len as usize;
             let (batch, consumed) = match entry.kind {
                 BlockKind::Raw => decode_assertion_block(&data[start..end], &symbols)?,
                 BlockKind::Archetype => decode_archetype_block(&data[start..end], &symbols)?,
@@ -310,6 +339,14 @@ pub fn read_segment<V: Vfs>(vfs: &V, segment_id: u64) -> Result<LoadedSegment, S
                     segment_id,
                     reason: "block directory size/count mismatch".to_owned(),
                 });
+            }
+            for a in &batch {
+                if !seen_aids.insert(a.aid) {
+                    return Err(StorageError::CorruptSegment {
+                        segment_id,
+                        reason: format!("duplicate assertion {} in segment", a.aid),
+                    });
+                }
             }
             assertions.extend(batch);
             blocks_read += 1;

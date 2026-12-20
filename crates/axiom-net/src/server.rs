@@ -21,6 +21,9 @@ use crate::wire::{
 };
 
 const MAX_FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CONCURRENT_CLIENTS: usize = 64;
+const MAX_SUBS_PER_CONN: usize = 64;
 
 /// Multi-threaded TCP server serving `AXNP` v1 clients against a [`ConcurrentAxiom`].
 pub struct AxiomServer<V: Vfs + Send + Sync + 'static> {
@@ -45,6 +48,11 @@ impl<V: Vfs + Send + Sync + 'static> AxiomServer<V> {
                 reap_finished_workers(&mut workers);
                 match listener.accept() {
                     Ok((stream, _peer)) => {
+                        if workers.len() >= MAX_CONCURRENT_CLIENTS {
+                            drop(stream);
+                            thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_nodelay(true);
                         let db_c = db.clone();
@@ -57,7 +65,9 @@ impl<V: Vfs + Send + Sync + 'static> AxiomServer<V> {
                     Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        thread::sleep(Duration::from_millis(50));
+                    }
                 }
             }
             for w in workers {
@@ -124,6 +134,7 @@ fn handle_connection<V: Vfs + Send + Sync + 'static>(
     stop: Arc<AtomicBool>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let _ = stream.set_write_timeout(Some(MAX_FRAME_WRITE_TIMEOUT));
     let mut conn_views = ConnViewsGuard {
         views: BTreeMap::new(),
         active_subs,
@@ -138,8 +149,23 @@ fn handle_connection<V: Vfs + Send + Sync + 'static>(
             Ok(None) => continue,
             Err(_) => break,
         };
+        let sid = req.stream_id;
         let resp = dispatch_frame(&db, &mut conn_views.views, &conn_views.active_subs, req);
-        if write_wire_frame(&mut stream, &resp).is_err() {
+        let to_send = if resp.payload.len() > crate::wire::MAX_WIRE_PAYLOAD_LEN {
+            WireFrame {
+                stream_id: sid,
+                op: WireOp::Err,
+                payload: format!(
+                    "response payload {} exceeds max {} bytes",
+                    resp.payload.len(),
+                    crate::wire::MAX_WIRE_PAYLOAD_LEN
+                )
+                .into_bytes(),
+            }
+        } else {
+            resp
+        };
+        if write_wire_frame(&mut stream, &to_send).is_err() {
             break;
         }
     }
@@ -219,20 +245,27 @@ fn dispatch_frame<V: Vfs + Send + Sync + 'static>(
             Err(e) => err_frame(e.to_string()),
         },
         WireOp::SubscribeView => match String::from_utf8(req.payload) {
-            Ok(aql) => match db.read(|eng| IncrementalView::create(eng, &aql)) {
-                Ok(view) => {
-                    let initial_rows = view.rows().len() as u64;
-                    if views.insert(sid, view).is_none() {
-                        active_subs.fetch_add(1, Ordering::AcqRel);
-                    }
-                    WireFrame {
-                        stream_id: sid,
-                        op: WireOp::Ok,
-                        payload: initial_rows.to_le_bytes().to_vec(),
-                    }
+            Ok(aql) => {
+                if !views.contains_key(&sid) && views.len() >= MAX_SUBS_PER_CONN {
+                    return err_frame(format!(
+                        "connection reached max {MAX_SUBS_PER_CONN} subscribed views"
+                    ));
                 }
-                Err(e) => err_frame(e.to_string()),
-            },
+                match db.read(|eng| IncrementalView::create(eng, &aql)) {
+                    Ok(view) => {
+                        let initial_rows = view.rows().len() as u64;
+                        if views.insert(sid, view).is_none() {
+                            active_subs.fetch_add(1, Ordering::AcqRel);
+                        }
+                        WireFrame {
+                            stream_id: sid,
+                            op: WireOp::Ok,
+                            payload: initial_rows.to_le_bytes().to_vec(),
+                        }
+                    }
+                    Err(e) => err_frame(e.to_string()),
+                }
+            }
             Err(e) => err_frame(e.to_string()),
         },
         WireOp::PollViewDelta => {

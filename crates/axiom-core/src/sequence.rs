@@ -73,7 +73,7 @@ pub fn materialize_rga(
         siblings.sort_by(|a, b| b.t_assert.cmp(&a.t_assert).then_with(|| b.aid.cmp(&a.aid)));
     }
 
-    let mut out = Vec::with_capacity(active_ids.len());
+    let mut out = Vec::with_capacity(active_ids.len().min(all_seq_assertions.len()));
     let mut visited: HashSet<AssertionId> = HashSet::with_capacity(all_seq_assertions.len());
     let mut stack: Vec<&Assertion> = Vec::new();
 
