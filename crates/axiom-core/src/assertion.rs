@@ -75,6 +75,9 @@ impl Assertion {
                 target: self.aid,
             });
         }
+        if self.t_assert.physical_ms == u64::MAX && self.t_assert.logical == u32::MAX {
+            return Err(AxiomError::ClockOverflow);
+        }
         // ValidInterval already guarantees start < end at construction.
         Ok(())
     }

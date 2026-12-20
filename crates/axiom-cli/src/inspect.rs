@@ -3,6 +3,9 @@
 use axiom_storage::{OsVfs, Vfs, WAL_FILENAME, Wal, load_latest_manifest, read_segment};
 
 pub fn run_inspect(dir: &str) -> Result<(), String> {
+    if !std::path::Path::new(dir).is_dir() {
+        return Err(format!("directory not found: '{dir}'"));
+    }
     let vfs = OsVfs::open(dir).map_err(|e| format!("failed to open '{dir}': {e}"))?;
     let Some(manifest) =
         load_latest_manifest(&vfs).map_err(|e| format!("failed to load manifest: {e}"))?
@@ -58,15 +61,22 @@ pub fn run_inspect(dir: &str) -> Result<(), String> {
         );
     }
 
-    let (_, wal_rec) = Wal::open_or_create(vfs, manifest.db_id, manifest.wal_epoch, 1)
-        .map_err(|e| format!("WAL inspect failed ({WAL_FILENAME}): {e}"))?;
-    println!(
-        "wal             : epoch={} records={} last_lsn={} truncated_bytes={}",
-        wal_rec.header.wal_epoch,
-        wal_rec.records.len(),
-        wal_rec.last_lsn,
-        wal_rec.truncated_bytes
-    );
+    match Wal::inspect_readonly(&vfs, manifest.db_id)
+        .map_err(|e| format!("WAL inspect failed ({WAL_FILENAME}): {e}"))?
+    {
+        Some(wal_rec) => {
+            println!(
+                "wal             : epoch={} records={} last_lsn={} corrupt_tail_bytes={}",
+                wal_rec.header.wal_epoch,
+                wal_rec.records.len(),
+                wal_rec.last_lsn,
+                wal_rec.truncated_bytes
+            );
+        }
+        None => {
+            println!("wal             : (absent)");
+        }
+    }
 
     Ok(())
 }

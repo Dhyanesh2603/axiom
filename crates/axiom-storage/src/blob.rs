@@ -180,6 +180,15 @@ impl<V: Vfs> BlobStore<V> {
             sha256: hex.clone(),
             reason: "blob length overflows usize".to_owned(),
         })?;
+        if cap > reader.remaining() {
+            return Err(StorageError::CorruptBlob {
+                sha256: hex,
+                reason: format!(
+                    "header total_len {cap} exceeds remaining {} bytes",
+                    reader.remaining()
+                ),
+            });
+        }
         let mut out = Vec::with_capacity(cap);
         for chunk_idx in 0..chunk_count {
             let chunk_len = reader.read_u32_le()? as usize;

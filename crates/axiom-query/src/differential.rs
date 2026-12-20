@@ -49,6 +49,7 @@ pub struct IncrementalView {
     columns: Vec<String>,
     last_closure: CausalBitmap,
     last_superseded: CausalBitmap,
+    index_generation: u64,
     active_by_pattern: Vec<BTreeMap<AssertionId, Assertion>>,
     cached_tries: Vec<PatternTrie>,
     rows: BTreeMap<Vec<Atom>, i64>,
@@ -139,6 +140,7 @@ impl IncrementalView {
             proj_indices,
             last_closure,
             last_superseded,
+            index_generation: engine.index().generation(),
             active_by_pattern,
             cached_tries,
             rows,
@@ -163,56 +165,100 @@ impl IncrementalView {
     /// incrementally maintained [`PatternTuples`] and exact telescoping semi-naive WCOJ.
     pub fn refresh<V: Vfs>(&mut self, engine: &AxiomEngine<V>) -> Result<ViewDelta, QueryError> {
         let (cur_closure, cur_superseded) = engine.frame_bitmaps(self.frame_id)?;
+        let cur_gen = engine.index().generation();
         let valid_at = engine.get_frame(self.frame_id).and_then(|f| f.valid_at);
 
         let mut ins_assertions = Vec::new();
-        for seq in cur_closure.difference_iter(&self.last_closure) {
-            if cur_superseded.contains(seq) {
-                continue;
-            }
-            let Some(aid) = engine.index().causal.aid_of(seq) else {
-                continue;
-            };
-            let Some(a) = engine.get_assertion(aid) else {
-                continue;
-            };
-            if a.op != AssertionOp::Assert {
-                continue;
-            }
-            if let Some(t) = valid_at
-                && !a.t_valid.contains(t)
-            {
-                continue;
-            }
-            ins_assertions.push(a.clone());
-        }
-
         let mut del_assertions = Vec::new();
-        for seq in cur_superseded.difference_iter(&self.last_superseded) {
-            if !self.last_closure.contains(seq) || self.last_superseded.contains(seq) {
-                continue;
+
+        if cur_gen != self.index_generation {
+            // Index was rebuilt (compaction/GC/schema change/checkpoint reload):
+            // reconcile directly by stable AssertionId instead of dense SeqId bitmaps.
+            let mut active_now: BTreeMap<AssertionId, &Assertion> = BTreeMap::new();
+            for seq in cur_closure.difference_iter(cur_superseded) {
+                let Some(aid) = engine.index().causal.aid_of(seq) else {
+                    continue;
+                };
+                let Some(a) = engine.get_assertion(aid) else {
+                    continue;
+                };
+                if a.op != AssertionOp::Assert {
+                    continue;
+                }
+                if let Some(t) = valid_at
+                    && !a.t_valid.contains(t)
+                {
+                    continue;
+                }
+                active_now.insert(aid, a);
             }
-            let Some(aid) = engine.index().causal.aid_of(seq) else {
-                continue;
-            };
-            let Some(a) = engine.get_assertion(aid) else {
-                continue;
-            };
-            if a.op != AssertionOp::Assert {
-                continue;
+
+            let mut seen_ins = std::collections::BTreeSet::new();
+            let mut seen_del = std::collections::BTreeSet::new();
+            for (p_idx, pat) in self.query.patterns.iter().enumerate() {
+                for (&aid, a) in &self.active_by_pattern[p_idx] {
+                    if !active_now.contains_key(&aid) && seen_del.insert(aid) {
+                        del_assertions.push(a.clone());
+                    }
+                }
+                for (&aid, &a) in &active_now {
+                    if assertion_matches_constants(a, pat)
+                        && !self.active_by_pattern[p_idx].contains_key(&aid)
+                        && seen_ins.insert(aid)
+                    {
+                        ins_assertions.push(a.clone());
+                    }
+                }
             }
-            if let Some(t) = valid_at
-                && !a.t_valid.contains(t)
-            {
-                continue;
+        } else {
+            for seq in cur_closure.difference_iter(&self.last_closure) {
+                if cur_superseded.contains(seq) {
+                    continue;
+                }
+                let Some(aid) = engine.index().causal.aid_of(seq) else {
+                    continue;
+                };
+                let Some(a) = engine.get_assertion(aid) else {
+                    continue;
+                };
+                if a.op != AssertionOp::Assert {
+                    continue;
+                }
+                if let Some(t) = valid_at
+                    && !a.t_valid.contains(t)
+                {
+                    continue;
+                }
+                ins_assertions.push(a.clone());
             }
-            del_assertions.push(a.clone());
+
+            for seq in cur_superseded.difference_iter(&self.last_superseded) {
+                if !self.last_closure.contains(seq) || self.last_superseded.contains(seq) {
+                    continue;
+                }
+                let Some(aid) = engine.index().causal.aid_of(seq) else {
+                    continue;
+                };
+                let Some(a) = engine.get_assertion(aid) else {
+                    continue;
+                };
+                if a.op != AssertionOp::Assert {
+                    continue;
+                }
+                if let Some(t) = valid_at
+                    && !a.t_valid.contains(t)
+                {
+                    continue;
+                }
+                del_assertions.push(a.clone());
+            }
         }
 
         let delta_assertions_processed = ins_assertions.len() + del_assertions.len();
         if delta_assertions_processed == 0 {
             self.last_closure = cur_closure.clone();
             self.last_superseded = cur_superseded.clone();
+            self.index_generation = cur_gen;
             return Ok(ViewDelta {
                 inserted_rows: Vec::new(),
                 deleted_rows: Vec::new(),
@@ -231,7 +277,9 @@ impl IncrementalView {
             let mut ins_tuples = Vec::new();
             let mut ins_raw = Vec::new();
             for a in &ins_assertions {
-                if assertion_matches_constants(a, pat) {
+                if assertion_matches_constants(a, pat)
+                    && !self.active_by_pattern[p_idx].contains_key(&a.aid)
+                {
                     let single =
                         PatternTuples::from_single(a, pat, &self.var_order, &self.pushed_filters);
                     if !single.counts.is_empty() {
@@ -332,6 +380,7 @@ impl IncrementalView {
 
         self.last_closure = cur_closure.clone();
         self.last_superseded = cur_superseded.clone();
+        self.index_generation = cur_gen;
 
         Ok(ViewDelta {
             inserted_rows,
@@ -449,6 +498,7 @@ impl IncrementalView {
             .to_owned();
 
         let vo_len = r.read_u32_le()? as usize;
+        r.checked_capacity(vo_len, 4)?;
         let mut var_order = Vec::with_capacity(vo_len);
         for _ in 0..vo_len {
             let len = r.read_u32_le()? as usize;
@@ -460,12 +510,14 @@ impl IncrementalView {
         }
 
         let closure_len = r.read_u32_le()? as usize;
+        r.checked_capacity(closure_len, 4)?;
         let mut last_closure = CausalBitmap::new();
         for _ in 0..closure_len {
             last_closure.insert(SeqId(r.read_u32_le()?));
         }
 
         let sup_len = r.read_u32_le()? as usize;
+        r.checked_capacity(sup_len, 4)?;
         let mut last_superseded = CausalBitmap::new();
         for _ in 0..sup_len {
             last_superseded.insert(SeqId(r.read_u32_le()?));
@@ -532,9 +584,11 @@ impl IncrementalView {
         }
 
         let row_count = r.read_u32_le()? as usize;
+        r.checked_capacity(row_count, 12)?;
         let mut rows = BTreeMap::new();
         for _ in 0..row_count {
             let cols = r.read_u32_le()? as usize;
+            r.checked_capacity(cols, 1)?;
             let mut row = Vec::with_capacity(cols);
             for _ in 0..cols {
                 row.push(decode_atom(&mut r)?);
@@ -555,6 +609,8 @@ impl IncrementalView {
             columns,
             last_closure,
             last_superseded,
+            // Force AssertionId reconciliation on first refresh after loading a checkpoint.
+            index_generation: 0,
             active_by_pattern,
             cached_tries,
             rows,

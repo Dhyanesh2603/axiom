@@ -92,8 +92,10 @@ impl<V: Vfs + Send + Sync + 'static> ConcurrentAxiom<V> {
         tx: &Transaction<V>,
         entity: Identity,
     ) -> Result<DocumentProjection, EngineError> {
-        let base = self.read(|e| e.project_document(tx.parent_frame(), entity))?;
-        Ok(tx.project_document(&base, entity))
+        self.read(|e| {
+            let base = e.project_document(tx.parent_frame(), entity)?;
+            Ok(tx.project_document_with_lookup(&base, entity, |aid| e.get_assertion(aid).cloned()))
+        })
     }
 
     pub fn ebr_stats(&self) -> EbrStats {

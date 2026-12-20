@@ -49,6 +49,8 @@ pub enum AxiomError {
     StrictSlotConflict { conflicts: Vec<SlotConflict> },
     /// A lattice merge policy could not be applied to the conflicting bindings.
     InvalidLatticeMerge { kind: KindId, reason: String },
+    /// Hybrid logical clock cannot advance beyond `(u64::MAX, u32::MAX)`.
+    ClockOverflow,
 }
 
 impl fmt::Display for AxiomError {
@@ -100,6 +102,9 @@ impl fmt::Display for AxiomError {
             }
             Self::InvalidLatticeMerge { kind, reason } => {
                 write!(f, "invalid lattice merge for kind {kind}: {reason}")
+            }
+            Self::ClockOverflow => {
+                write!(f, "hybrid logical clock overflow at (u64::MAX, u32::MAX)")
             }
         }
     }

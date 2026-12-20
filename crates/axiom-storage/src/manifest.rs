@@ -112,12 +112,14 @@ impl FrameDescriptor {
         };
         let cut_len =
             usize::try_from(reader.read_uvarint()?).map_err(|_| CodecError::LengthOverflow)?;
+        reader.checked_capacity(cut_len, 16)?;
         let mut cut = Vec::with_capacity(cut_len);
         for _ in 0..cut_len {
             cut.push(AssertionId::from_identity(reader.read_identity()?));
         }
         let overlay_len =
             usize::try_from(reader.read_uvarint()?).map_err(|_| CodecError::LengthOverflow)?;
+        reader.checked_capacity(overlay_len, 16)?;
         let mut overlay = Vec::with_capacity(overlay_len);
         for _ in 0..overlay_len {
             overlay.push(AssertionId::from_identity(reader.read_identity()?));
@@ -252,6 +254,7 @@ impl Manifest {
 
         let seg_count =
             usize::try_from(reader.read_uvarint()?).map_err(|_| CodecError::LengthOverflow)?;
+        reader.checked_capacity(seg_count, 8)?;
         let mut segments = Vec::with_capacity(seg_count);
         for _ in 0..seg_count {
             segments.push(reader.read_u64_le()?);
@@ -259,6 +262,7 @@ impl Manifest {
 
         let frame_count =
             usize::try_from(reader.read_uvarint()?).map_err(|_| CodecError::LengthOverflow)?;
+        reader.checked_capacity(frame_count, 36)?;
         let mut frames = Vec::with_capacity(frame_count);
         for _ in 0..frame_count {
             frames.push(FrameDescriptor::decode_from(&mut reader)?);
@@ -311,6 +315,7 @@ pub fn load_latest_manifest<V: Vfs>(vfs: &V) -> Result<Option<Manifest>, Storage
         .collect();
     candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
 
+    let has_candidates = !candidates.is_empty();
     for (gen_from_name, name) in candidates {
         let Ok(bytes) = vfs.read_all(&name) else {
             continue;
@@ -322,6 +327,11 @@ pub fn load_latest_manifest<V: Vfs>(vfs: &V) -> Result<Option<Manifest>, Storage
             continue;
         }
         return Ok(Some(manifest));
+    }
+    if has_candidates {
+        return Err(StorageError::CorruptManifest(
+            "all existing .axman manifest file(s) failed validation".to_owned(),
+        ));
     }
     Ok(None)
 }

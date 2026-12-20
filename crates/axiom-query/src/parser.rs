@@ -118,12 +118,12 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<QueryStmt, QueryError> {
-        match self.peek_kind() {
-            TokenKind::Explain => {
-                self.bump();
-                let inner = self.parse_stmt()?;
-                Ok(QueryStmt::Explain(Box::new(inner)))
-            }
+        let mut is_explain = false;
+        while matches!(self.peek_kind(), TokenKind::Explain) {
+            self.bump();
+            is_explain = true;
+        }
+        let stmt = match self.peek_kind() {
             TokenKind::Find => Ok(QueryStmt::Find(self.parse_find()?)),
             TokenKind::Diff => self.parse_diff(),
             TokenKind::Lineage => {
@@ -184,6 +184,11 @@ impl Parser {
                     ),
                 })
             }
+        }?;
+        if is_explain {
+            Ok(QueryStmt::Explain(Box::new(stmt)))
+        } else {
+            Ok(stmt)
         }
     }
 

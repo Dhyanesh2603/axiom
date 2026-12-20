@@ -79,23 +79,50 @@ pub fn sync_frames<V1: Vfs, V2: Vfs>(
         });
     }
 
-    let to_import = export_assertions_topological(&src.engine, &missing_ids);
+    let mut genuinely_new_ids: Vec<AssertionId> = Vec::new();
+    let mut already_local_ids: Vec<AssertionId> = Vec::new();
+    for aid in missing_ids {
+        if dst.engine.get_assertion(aid).is_some() {
+            already_local_ids.push(aid);
+        } else {
+            genuinely_new_ids.push(aid);
+        }
+    }
+
+    let to_import = export_assertions_topological(&src.engine, &genuinely_new_ids);
     let transferred_assertions = to_import.len();
 
-    let lca_set: BTreeSet<AssertionId> = dst_ids.intersection(&src_ids).copied().collect();
+    let mut lca_set: BTreeSet<AssertionId> = dst_ids.intersection(&src_ids).copied().collect();
+    lca_set.extend(already_local_ids);
     let lca_tips: CausalFrontier = dst.engine.index().causal.frontier_of(&lca_set);
 
-    dst.sync_seq = dst.sync_seq.wrapping_add(1);
-    let sync_fid = FrameId::from_label(&format!(
-        "frame:sync:{}:{}:{}",
-        dst.node_id, src.node_id, dst.sync_seq
-    ));
+    let sync_fid = loop {
+        dst.sync_seq = dst.sync_seq.wrapping_add(1);
+        let candidate = FrameId::from_label(&format!(
+            "frame:sync:{}:{}:{}",
+            dst.node_id, src.node_id, dst.sync_seq
+        ));
+        if dst.engine.get_frame(candidate).is_none() {
+            break candidate;
+        }
+    };
     let staging_policy = PolicyId::from_label("policy:cluster-staging-coexist");
     dst.engine
         .define_policy(staging_policy, ResolutionPolicy::Coexist);
     dst.engine.fork_at_cut(sync_fid, lca_tips, staging_policy)?;
-    dst.engine.append_batch(sync_fid, &to_import)?;
-    let merge_report = dst.engine.merge(frame_id, sync_fid, dst.replica_actor)?;
+    if !to_import.is_empty()
+        && let Err(e) = dst.engine.append_batch(sync_fid, &to_import)
+    {
+        let _ = dst.engine.drop_frame(sync_fid);
+        return Err(e);
+    }
+    let merge_report = match dst.engine.merge(frame_id, sync_fid, dst.replica_actor) {
+        Ok(report) => report,
+        Err(e) => {
+            let _ = dst.engine.drop_frame(sync_fid);
+            return Err(e);
+        }
+    };
     dst.engine.drop_frame(sync_fid)?;
 
     Ok(SyncReport {

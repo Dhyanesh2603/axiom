@@ -87,6 +87,36 @@ impl<V: Vfs + Send + Sync + 'static> GroupCommitter<V> {
     }
 
     fn run_leader_loop(&self) {
+        struct LeaderReset<'a> {
+            queue: &'a Mutex<QueueState>,
+            pending_replies: Vec<TxResultSlot>,
+            armed: bool,
+        }
+
+        impl Drop for LeaderReset<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                for reply in self.pending_replies.drain(..) {
+                    let (lock, cvar) = &*reply;
+                    if let Ok(mut slot) = lock.lock()
+                        && slot.is_none()
+                    {
+                        *slot = Some(Err(EngineError::Storage(
+                            axiom_storage::StorageError::InjectedFault(
+                                "group commit leader panicked".to_owned(),
+                            ),
+                        )));
+                        cvar.notify_one();
+                    }
+                }
+                if let Ok(mut q) = self.queue.lock() {
+                    q.leader_active = false;
+                }
+            }
+        }
+
         loop {
             let batch: Vec<PendingTx> = {
                 let mut q = self.queue.lock().expect("group commit lock");
@@ -106,6 +136,12 @@ impl<V: Vfs + Send + Sync + 'static> GroupCommitter<V> {
                 replies.push(p.reply);
             }
 
+            let mut reset = LeaderReset {
+                queue: &self.queue,
+                pending_replies: replies,
+                armed: true,
+            };
+
             let outcomes = {
                 let mut engine = self.engine.write().expect("engine write lock");
                 engine.commit_tx_wave(items)
@@ -113,7 +149,8 @@ impl<V: Vfs + Send + Sync + 'static> GroupCommitter<V> {
 
             let mut committed = 0u64;
             let mut aborted = 0u64;
-            for (reply, outcome) in replies.into_iter().zip(outcomes) {
+            let ready_replies = std::mem::take(&mut reset.pending_replies);
+            for (reply, outcome) in ready_replies.into_iter().zip(outcomes) {
                 if outcome.is_ok() {
                     committed += 1;
                 } else {
@@ -129,6 +166,7 @@ impl<V: Vfs + Send + Sync + 'static> GroupCommitter<V> {
             self.ebr.retire(committed);
             let _ = self.ebr.try_reclaim();
 
+            reset.armed = false;
             {
                 let mut q = self.queue.lock().expect("group commit lock");
                 q.stats.total_waves += 1;

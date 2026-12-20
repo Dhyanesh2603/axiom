@@ -20,11 +20,25 @@ pub struct MultiAxisIndex {
     pub slot: SlotKeyIndex,
     pub vector: VectorIndex,
     indexed_assertions: BTreeSet<AssertionId>,
+    generation: u64,
 }
 
 impl MultiAxisIndex {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            generation: 1,
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[inline]
+    pub fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
     }
 
     /// Idempotently indexes `assertion` across all four axes.

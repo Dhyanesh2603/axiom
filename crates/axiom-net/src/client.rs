@@ -41,6 +41,12 @@ impl AxiomClient {
             },
         )?;
         let resp = read_wire_frame(&mut self.stream)?;
+        if resp.stream_id != stream_id {
+            return Err(NetError::Protocol(format!(
+                "response stream_id mismatch: expected {stream_id}, got {}",
+                resp.stream_id
+            )));
+        }
         if resp.op == WireOp::Err {
             let msg = String::from_utf8_lossy(&resp.payload).into_owned();
             return Err(NetError::Remote(msg));

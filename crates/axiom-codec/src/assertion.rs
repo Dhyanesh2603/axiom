@@ -195,6 +195,7 @@ pub fn decode_assertion_block(
 
     let mut body = ByteReader::new(body_bytes);
     let count = body.read_u32_le()? as usize;
+    body.checked_capacity(count, 16)?;
     let mut assertions = Vec::with_capacity(count);
     for _ in 0..count {
         assertions.push(decode_assertion(&mut body, symbols)?);
