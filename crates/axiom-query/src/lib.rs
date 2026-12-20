@@ -22,10 +22,11 @@ pub use ast::{
     PatternTerm, ProjectionItem, QueryStmt,
 };
 pub use differential::{
-    IncrementalView, VIEW_CHECKPOINT_MAGIC, VIEW_CHECKPOINT_VERSION, ViewDelta,
+    AggDelta, IncrementalAggView, IncrementalView, VIEW_CHECKPOINT_MAGIC, VIEW_CHECKPOINT_VERSION,
+    ViewDelta,
 };
 pub use error::QueryError;
-pub use executor::{QueryEngine, QueryResult};
+pub use executor::{DiffRow, QueryEngine, QueryResult, describe_frame_diff};
 pub use ir::{
     IrFilter, IrFilterRhs, IrFrameExpr, IrHypergraphQuery, IrPattern, IrProjection, LogicalPlan,
     lower_to_ir, resolve_frame_id,

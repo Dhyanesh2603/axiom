@@ -224,3 +224,113 @@ fn slot_key_index_isolates_keyed_vs_unique_kinds() {
     let event_key = registry.slot_key_for(&seg_batch[2]);
     assert!(index.slot.candidates_for(&event_key).is_none());
 }
+
+#[test]
+fn hnsw_achieves_high_recall_and_respects_frame_visibility() {
+    use axiom_core::CanonicalF32;
+    use axiom_index::{DistanceMetric, VectorIndex};
+    use std::collections::BTreeSet;
+
+    fn next_f32(state: &mut u64) -> f32 {
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        ((z >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
+    }
+
+    let k_doc = kind("doc:emb");
+    let r_subj = role("subject");
+    let r_vec = role("vec");
+    let actor = id("actor:hnsw");
+    let mut clock = HlcClock::new(1);
+    let mut idx = VectorIndex::new();
+    let mut state = 0xDEAD_BEEF_1234_5678u64;
+    let dim = 32usize;
+    let n = 1000usize;
+
+    let mut all_vecs: Vec<(AssertionId, Vec<f32>)> = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut v = Vec::with_capacity(dim);
+        for _ in 0..dim {
+            v.push(next_f32(&mut state));
+        }
+        let a_id = aid(&format!("vec:{i}"));
+        let raw_atom = Atom::Lit(literal_vec(&v));
+        let assertion = Assertion::builder(
+            a_id,
+            k_doc,
+            AssertionOp::Assert,
+            clock.tick(i as u64),
+            actor,
+        )
+        .bind(r_subj, Atom::reference(id(&format!("doc:{i}"))))
+        .bind(r_vec, raw_atom)
+        .build()
+        .unwrap();
+        idx.insert(&assertion, r_subj);
+        all_vecs.push((a_id, v));
+    }
+
+    fn literal_vec(v: &[f32]) -> axiom_core::Literal {
+        axiom_core::Literal::VecF32(v.iter().map(|&x| CanonicalF32::new(x)).collect())
+    }
+
+    assert_eq!(idx.len(), n);
+    assert!(idx.max_level(k_doc, r_vec, dim).unwrap_or(0) >= 1);
+
+    // Measure average recall@10 across 25 random queries against exact brute-force Cosine top-10.
+    let queries = 25usize;
+    let top_k = 10usize;
+    let mut hits = 0usize;
+    for _ in 0..queries {
+        let q: Vec<f32> = (0..dim).map(|_| next_f32(&mut state)).collect();
+        let q_norm: f64 = q
+            .iter()
+            .map(|&x| f64::from(x) * f64::from(x))
+            .sum::<f64>()
+            .sqrt();
+        let mut exact: Vec<(AssertionId, f64)> = all_vecs
+            .iter()
+            .map(|(a_id, v)| {
+                let dot: f64 = v
+                    .iter()
+                    .zip(&q)
+                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                    .sum();
+                let vn: f64 = v
+                    .iter()
+                    .map(|&x| f64::from(x) * f64::from(x))
+                    .sum::<f64>()
+                    .sqrt();
+                (*a_id, dot / (vn * q_norm))
+            })
+            .collect();
+        exact.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let exact_set: BTreeSet<AssertionId> =
+            exact.iter().take(top_k).map(|(id, _)| *id).collect();
+
+        let ann = idx.search_filtered(k_doc, r_vec, &q, top_k, DistanceMetric::Cosine, |_| true);
+        assert_eq!(ann.len(), top_k);
+        hits += ann
+            .iter()
+            .filter(|(id, _, _)| exact_set.contains(id))
+            .count();
+    }
+    let recall = hits as f64 / (queries * top_k) as f64;
+    assert!(
+        recall >= 0.95,
+        "expected HNSW recall@10 >= 0.95 on 1000x32d, got {recall:.4}"
+    );
+
+    // Filtered Frame visibility: hide 99% of vectors (keep only every 100th -> 10 vectors).
+    let q = all_vecs[0].1.clone();
+    let visible: BTreeSet<AssertionId> = (0..n).step_by(100).map(|i| all_vecs[i].0).collect();
+    let filtered = idx.search_filtered(k_doc, r_vec, &q, 5, DistanceMetric::Cosine, |id| {
+        visible.contains(&id)
+    });
+    assert_eq!(filtered.len(), 5);
+    assert_eq!(filtered[0].0, all_vecs[0].0);
+    assert!(filtered.iter().all(|(id, _, _)| visible.contains(id)));
+}

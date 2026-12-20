@@ -19,4 +19,7 @@ pub use identity::IdentityIndex;
 pub use incidence::IncidenceIndex;
 pub use multi::MultiAxisIndex;
 pub use slot::SlotKeyIndex;
-pub use vector::{DistanceMetric, VectorEntry, VectorIndex};
+pub use vector::{
+    DistanceMetric, HNSW_EF_CONSTRUCTION, HNSW_EF_SEARCH, HNSW_M, HNSW_M_MAX0, VectorEntry,
+    VectorIndex,
+};

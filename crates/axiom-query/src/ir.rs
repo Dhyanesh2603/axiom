@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use axiom_core::{AssertionId, Atom, FrameId, Identity, KindId, RoleId};
+use axiom_index::DistanceMetric;
 
 use crate::ast::{
     AggFunc, CompareOp, FilterRhs, FrameExpr, OrderBySpec, PatternTerm, ProjectionItem, QueryStmt,
@@ -27,6 +28,21 @@ pub enum LogicalPlan {
     Timeline {
         entity: Identity,
         frame: FrameId,
+    },
+    Similar {
+        query_bits: Vec<u32>,
+        top_k: usize,
+        frame: FrameId,
+        target: Option<(KindId, RoleId)>,
+        metric: DistanceMetric,
+    },
+    Reach {
+        kind: KindId,
+        parent_role: RoleId,
+        child_role: RoleId,
+        start: Atom,
+        frame: FrameId,
+        max_depth: usize,
     },
     Explain(Box<LogicalPlan>),
 }
@@ -123,6 +139,48 @@ pub fn lower_to_ir(stmt: &QueryStmt) -> Result<LogicalPlan, QueryError> {
         } => Ok(LogicalPlan::Timeline {
             entity: Identity::from_label(entity_label),
             frame: resolve_frame_id(frame),
+        }),
+        QueryStmt::Similar {
+            query_bits,
+            top_k,
+            frame,
+            target,
+            metric,
+        } => {
+            if query_bits.is_empty() {
+                return Err(QueryError::Validation(
+                    "SIMILAR query vector must not be empty".to_owned(),
+                ));
+            }
+            if *top_k == 0 {
+                return Err(QueryError::Validation(
+                    "SIMILAR TOP k must be > 0".to_owned(),
+                ));
+            }
+            Ok(LogicalPlan::Similar {
+                query_bits: query_bits.clone(),
+                top_k: *top_k,
+                frame: resolve_frame_id(frame),
+                target: target
+                    .as_ref()
+                    .map(|(k, r)| (KindId::from_label(k), RoleId::from_label(r))),
+                metric: *metric,
+            })
+        }
+        QueryStmt::Reach {
+            kind,
+            parent_role,
+            child_role,
+            start,
+            frame,
+            max_depth,
+        } => Ok(LogicalPlan::Reach {
+            kind: KindId::from_label(kind),
+            parent_role: RoleId::from_label(parent_role),
+            child_role: RoleId::from_label(child_role),
+            start: start.clone(),
+            frame: resolve_frame_id(frame),
+            max_depth: *max_depth,
         }),
         QueryStmt::Find(q) => {
             if q.patterns.is_empty() {

@@ -1,6 +1,7 @@
 //! Recursive-descent parser for AQL (`parse_aql`).
 
 use axiom_core::{Atom, Identity};
+use axiom_index::DistanceMetric;
 
 use crate::ast::{
     AggFunc, CompareOp, FilterExpr, FilterRhs, FindQuery, FrameExpr, OrderBySpec, PatternAtom,
@@ -109,6 +110,14 @@ impl Parser {
             TokenKind::Min => Ok("min".to_owned()),
             TokenKind::Max => Ok("max".to_owned()),
             TokenKind::At => Ok("at".to_owned()),
+            TokenKind::Kind => Ok("kind".to_owned()),
+            TokenKind::Role => Ok("role".to_owned()),
+            TokenKind::Top => Ok("top".to_owned()),
+            TokenKind::Metric => Ok("metric".to_owned()),
+            TokenKind::Similar => Ok("similar".to_owned()),
+            TokenKind::Reach => Ok("reach".to_owned()),
+            TokenKind::Cosine => Ok("cosine".to_owned()),
+            TokenKind::Euclidean => Ok("euclidean".to_owned()),
             other => Err(QueryError::Parse {
                 line: tok.line,
                 col: tok.col,
@@ -174,13 +183,15 @@ impl Parser {
                     frame,
                 })
             }
+            TokenKind::Similar => self.parse_similar(),
+            TokenKind::Reach => self.parse_reach(),
             other => {
                 let tok = self.peek();
                 Err(QueryError::Parse {
                     line: tok.line,
                     col: tok.col,
                     msg: format!(
-                        "expected FIND, DIFF, LINEAGE, IMPACT, TIMELINE, or EXPLAIN, found {other:?}"
+                        "expected FIND, DIFF, LINEAGE, IMPACT, TIMELINE, SIMILAR, REACH, or EXPLAIN, found {other:?}"
                     ),
                 })
             }
@@ -190,6 +201,172 @@ impl Parser {
         } else {
             Ok(stmt)
         }
+    }
+
+    fn parse_similar(&mut self) -> Result<QueryStmt, QueryError> {
+        self.bump();
+        self.expect(&TokenKind::LBracket)?;
+        let mut query_bits = Vec::new();
+        if !matches!(self.peek_kind(), TokenKind::RBracket) {
+            loop {
+                let tok = self.bump();
+                let val: f32 = match tok.kind {
+                    TokenKind::Int(n) => n as f32,
+                    TokenKind::Float(s) => s.parse::<f32>().map_err(|e| QueryError::Parse {
+                        line: tok.line,
+                        col: tok.col,
+                        msg: format!("invalid float '{s}': {e}"),
+                    })?,
+                    other => {
+                        return Err(QueryError::Parse {
+                            line: tok.line,
+                            col: tok.col,
+                            msg: format!(
+                                "expected numeric element in SIMILAR vector, found {other:?}"
+                            ),
+                        });
+                    }
+                };
+                if !val.is_finite() {
+                    return Err(QueryError::Parse {
+                        line: tok.line,
+                        col: tok.col,
+                        msg: "SIMILAR vector components must be finite".to_owned(),
+                    });
+                }
+                query_bits.push(val.to_bits());
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.bump();
+                    if matches!(self.peek_kind(), TokenKind::RBracket) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(&TokenKind::RBracket)?;
+        if query_bits.is_empty() {
+            let tok = self.peek();
+            return Err(QueryError::Parse {
+                line: tok.line,
+                col: tok.col,
+                msg: "SIMILAR vector must not be empty".to_owned(),
+            });
+        }
+
+        self.expect(&TokenKind::Top)?;
+        let k_tok = self.bump();
+        let top_k = match k_tok.kind {
+            TokenKind::Int(n) if n > 0 => usize::try_from(n).map_err(|_| QueryError::Parse {
+                line: k_tok.line,
+                col: k_tok.col,
+                msg: "TOP k exceeds usize".to_owned(),
+            })?,
+            other => {
+                return Err(QueryError::Parse {
+                    line: k_tok.line,
+                    col: k_tok.col,
+                    msg: format!("expected positive integer after TOP, found {other:?}"),
+                });
+            }
+        };
+
+        let mut frame = "frame:main".to_owned();
+        let mut target = None;
+        let mut metric = DistanceMetric::Cosine;
+
+        loop {
+            match self.peek_kind() {
+                TokenKind::In => {
+                    self.bump();
+                    frame = self.expect_string("SIMILAR frame")?;
+                }
+                TokenKind::Kind => {
+                    self.bump();
+                    let kind = self.expect_string("SIMILAR kind")?;
+                    self.expect(&TokenKind::Role)?;
+                    let role = self.expect_string("SIMILAR role")?;
+                    target = Some((kind, role));
+                }
+                TokenKind::Metric => {
+                    self.bump();
+                    let m_tok = self.bump();
+                    metric = match m_tok.kind {
+                        TokenKind::Cosine => DistanceMetric::Cosine,
+                        TokenKind::Euclidean => DistanceMetric::Euclidean,
+                        other => {
+                            return Err(QueryError::Parse {
+                                line: m_tok.line,
+                                col: m_tok.col,
+                                msg: format!(
+                                    "expected COSINE or EUCLIDEAN after METRIC, found {other:?}"
+                                ),
+                            });
+                        }
+                    };
+                }
+                _ => break,
+            }
+        }
+
+        Ok(QueryStmt::Similar {
+            query_bits,
+            top_k,
+            frame,
+            target,
+            metric,
+        })
+    }
+
+    fn parse_reach(&mut self) -> Result<QueryStmt, QueryError> {
+        self.bump();
+        self.expect(&TokenKind::LParen)?;
+        let kind = self.expect_string("REACH kind")?;
+        self.expect(&TokenKind::Comma)?;
+        let parent_role = self.expect_ident("REACH parent role")?;
+        self.expect(&TokenKind::Comma)?;
+        let child_role = self.expect_ident("REACH child role")?;
+        self.expect(&TokenKind::Comma)?;
+        let start = self.parse_atom_literal()?;
+
+        let mut frame = "frame:main".to_owned();
+        let mut max_depth = 64usize;
+        loop {
+            match self.peek_kind() {
+                TokenKind::In => {
+                    self.bump();
+                    frame = self.expect_string("REACH frame")?;
+                }
+                TokenKind::Max => {
+                    self.bump();
+                    let d_tok = self.bump();
+                    max_depth = match d_tok.kind {
+                        TokenKind::Int(n) if (0..=10_000).contains(&n) => n as usize,
+                        other => {
+                            return Err(QueryError::Parse {
+                                line: d_tok.line,
+                                col: d_tok.col,
+                                msg: format!(
+                                    "expected integer depth in 0..=10000 after MAX, found {other:?}"
+                                ),
+                            });
+                        }
+                    };
+                }
+                _ => break,
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+
+        Ok(QueryStmt::Reach {
+            kind,
+            parent_role,
+            child_role,
+            start,
+            frame,
+            max_depth,
+        })
     }
 
     fn parse_diff(&mut self) -> Result<QueryStmt, QueryError> {
@@ -423,6 +600,21 @@ impl Parser {
         match tok.kind {
             TokenKind::Str(s) => Ok(Atom::utf8(s)),
             TokenKind::Int(n) => Ok(Atom::int64(n)),
+            TokenKind::Float(s) => {
+                let v = s.parse::<f64>().map_err(|e| QueryError::Parse {
+                    line: tok.line,
+                    col: tok.col,
+                    msg: format!("invalid float '{s}': {e}"),
+                })?;
+                if !v.is_finite() {
+                    return Err(QueryError::Parse {
+                        line: tok.line,
+                        col: tok.col,
+                        msg: "float literal must be finite".to_owned(),
+                    });
+                }
+                Ok(Atom::float64(v))
+            }
             TokenKind::True => Ok(Atom::bool(true)),
             TokenKind::False => Ok(Atom::bool(false)),
             TokenKind::RefLit(label) => Ok(Atom::reference(Identity::from_label(&label))),

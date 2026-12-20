@@ -27,6 +27,14 @@ pub enum TokenKind {
     Impact,
     Timeline,
     Explain,
+    Similar,
+    Top,
+    Kind,
+    Role,
+    Metric,
+    Cosine,
+    Euclidean,
+    Reach,
     And,
     True,
     False,
@@ -35,10 +43,13 @@ pub enum TokenKind {
     RefLit(String),
     Str(String),
     Int(i64),
+    Float(String),
     Ident(String),
     // Punctuation & comparison operators
     LParen,
     RParen,
+    LBracket,
+    RBracket,
     Comma,
     Colon,
     EqEq,
@@ -97,6 +108,16 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, QueryError> {
                 i += 1;
                 col += 1;
                 TokenKind::RParen
+            }
+            '[' => {
+                i += 1;
+                col += 1;
+                TokenKind::LBracket
+            }
+            ']' => {
+                i += 1;
+                col += 1;
+                TokenKind::RBracket
             }
             ',' => {
                 i += 1;
@@ -211,12 +232,54 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, QueryError> {
                         msg: "expected digits after '-'".to_owned(),
                     });
                 }
-                let parsed = raw.parse::<i64>().map_err(|e| QueryError::Lex {
-                    line: start_line,
-                    col: start_col,
-                    msg: format!("invalid integer '{raw}': {e}"),
-                })?;
-                TokenKind::Int(parsed)
+                let mut is_float = false;
+                if chars.get(i) == Some(&'.')
+                    && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit())
+                {
+                    is_float = true;
+                    raw.push('.');
+                    i += 1;
+                    col += 1;
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        raw.push(chars[i]);
+                        i += 1;
+                        col += 1;
+                    }
+                }
+                if chars.get(i).is_some_and(|c| *c == 'e' || *c == 'E') {
+                    is_float = true;
+                    raw.push(chars[i]);
+                    i += 1;
+                    col += 1;
+                    if chars.get(i).is_some_and(|c| *c == '+' || *c == '-') {
+                        raw.push(chars[i]);
+                        i += 1;
+                        col += 1;
+                    }
+                    let exp_start = i;
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        raw.push(chars[i]);
+                        i += 1;
+                        col += 1;
+                    }
+                    if i == exp_start {
+                        return Err(QueryError::Lex {
+                            line: start_line,
+                            col: start_col,
+                            msg: format!("invalid float exponent in '{raw}'"),
+                        });
+                    }
+                }
+                if is_float {
+                    TokenKind::Float(raw)
+                } else {
+                    let parsed = raw.parse::<i64>().map_err(|e| QueryError::Lex {
+                        line: start_line,
+                        col: start_col,
+                        msg: format!("invalid integer '{raw}': {e}"),
+                    })?;
+                    TokenKind::Int(parsed)
+                }
             }
             c if c.is_ascii_alphabetic() || c == '_' => {
                 let mut word = String::new();
@@ -250,6 +313,14 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, QueryError> {
                     "IMPACT" => TokenKind::Impact,
                     "TIMELINE" => TokenKind::Timeline,
                     "EXPLAIN" => TokenKind::Explain,
+                    "SIMILAR" => TokenKind::Similar,
+                    "TOP" => TokenKind::Top,
+                    "KIND" => TokenKind::Kind,
+                    "ROLE" => TokenKind::Role,
+                    "METRIC" => TokenKind::Metric,
+                    "COSINE" => TokenKind::Cosine,
+                    "EUCLIDEAN" => TokenKind::Euclidean,
+                    "REACH" => TokenKind::Reach,
                     "AND" => TokenKind::And,
                     "TRUE" => TokenKind::True,
                     "FALSE" => TokenKind::False,
