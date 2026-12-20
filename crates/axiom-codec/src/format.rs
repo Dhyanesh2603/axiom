@@ -389,6 +389,7 @@ pub fn decode_block_directory(input: &[u8]) -> Result<(Vec<BlockDirEntry>, usize
     }
     let mut body = ByteReader::new(body_bytes);
     let count = body.read_u32_le()? as usize;
+    body.checked_capacity(count, 17)?;
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
         let offset = body.read_u64_le()?;

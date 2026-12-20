@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -17,8 +17,10 @@ use crate::error::NetError;
 use crate::wire::{
     ServerProfile, WireFrame, WireOp, compute_32bucket_digest, decode_append_batch_payload,
     decode_bucket_fetch_req, decode_frame_pair, encode_assertion_list, encode_merkle_digest,
-    encode_view_delta, merkle_bucket_of, read_wire_frame, write_wire_frame,
+    encode_view_delta, merkle_bucket_of, read_wire_frame_with_poll, write_wire_frame,
 };
+
+const MAX_FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Multi-threaded TCP server serving `AXNP` v1 clients against a [`ConcurrentAxiom`].
 pub struct AxiomServer<V: Vfs + Send + Sync + 'static> {
@@ -35,21 +37,21 @@ impl<V: Vfs + Send + Sync + 'static> AxiomServer<V> {
         let addr = listener.local_addr()?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&shutdown);
-        let views: Arc<Mutex<BTreeMap<u32, IncrementalView>>> =
-            Arc::new(Mutex::new(BTreeMap::new()));
+        let active_subs = Arc::new(AtomicU64::new(0));
 
         let accept_thread = thread::spawn(move || {
-            let mut workers = Vec::new();
+            let mut workers: Vec<JoinHandle<()>> = Vec::new();
             while !stop_flag.load(Ordering::Acquire) {
+                reap_finished_workers(&mut workers);
                 match listener.accept() {
                     Ok((stream, _peer)) => {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_nodelay(true);
                         let db_c = db.clone();
-                        let views_c = Arc::clone(&views);
+                        let subs_c = Arc::clone(&active_subs);
                         let stop_c = Arc::clone(&stop_flag);
                         workers.push(thread::spawn(move || {
-                            handle_connection(stream, db_c, views_c, stop_c);
+                            handle_connection(stream, db_c, subs_c, stop_c);
                         }));
                     }
                     Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
@@ -90,24 +92,53 @@ impl<V: Vfs + Send + Sync + 'static> Drop for AxiomServer<V> {
     }
 }
 
+fn reap_finished_workers(workers: &mut Vec<JoinHandle<()>>) {
+    let mut i = 0;
+    while i < workers.len() {
+        if workers[i].is_finished() {
+            let _ = workers.swap_remove(i).join();
+        } else {
+            i += 1;
+        }
+    }
+}
+
+struct ConnViewsGuard {
+    views: BTreeMap<u32, IncrementalView>,
+    active_subs: Arc<AtomicU64>,
+}
+
+impl Drop for ConnViewsGuard {
+    fn drop(&mut self) {
+        let count = self.views.len() as u64;
+        if count > 0 {
+            self.active_subs.fetch_sub(count, Ordering::AcqRel);
+        }
+    }
+}
+
 fn handle_connection<V: Vfs + Send + Sync + 'static>(
     mut stream: TcpStream,
     db: ConcurrentAxiom<V>,
-    views: Arc<Mutex<BTreeMap<u32, IncrementalView>>>,
+    active_subs: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut conn_views = ConnViewsGuard {
+        views: BTreeMap::new(),
+        active_subs,
+    };
     while !stop.load(Ordering::Acquire) {
-        let req = match read_wire_frame(&mut stream) {
-            Ok(f) => f,
-            Err(NetError::Io(ref e))
-                if e.kind() == ErrorKind::TimedOut || e.kind() == ErrorKind::WouldBlock =>
-            {
-                continue;
-            }
+        let req = match read_wire_frame_with_poll(
+            &mut stream,
+            || stop.load(Ordering::Acquire),
+            MAX_FRAME_READ_TIMEOUT,
+        ) {
+            Ok(Some(f)) => f,
+            Ok(None) => continue,
             Err(_) => break,
         };
-        let resp = dispatch_frame(&db, &views, req);
+        let resp = dispatch_frame(&db, &mut conn_views.views, &conn_views.active_subs, req);
         if write_wire_frame(&mut stream, &resp).is_err() {
             break;
         }
@@ -116,7 +147,8 @@ fn handle_connection<V: Vfs + Send + Sync + 'static>(
 
 fn dispatch_frame<V: Vfs + Send + Sync + 'static>(
     db: &ConcurrentAxiom<V>,
-    views: &Mutex<BTreeMap<u32, IncrementalView>>,
+    views: &mut BTreeMap<u32, IncrementalView>,
+    active_subs: &AtomicU64,
     req: WireFrame,
 ) -> WireFrame {
     let sid = req.stream_id;
@@ -190,7 +222,9 @@ fn dispatch_frame<V: Vfs + Send + Sync + 'static>(
             Ok(aql) => match db.read(|eng| IncrementalView::create(eng, &aql)) {
                 Ok(view) => {
                     let initial_rows = view.rows().len() as u64;
-                    views.lock().expect("views lock").insert(sid, view);
+                    if views.insert(sid, view).is_none() {
+                        active_subs.fetch_add(1, Ordering::AcqRel);
+                    }
                     WireFrame {
                         stream_id: sid,
                         op: WireOp::Ok,
@@ -202,8 +236,7 @@ fn dispatch_frame<V: Vfs + Send + Sync + 'static>(
             Err(e) => err_frame(e.to_string()),
         },
         WireOp::PollViewDelta => {
-            let mut guard = views.lock().expect("views lock");
-            let Some(view) = guard.get_mut(&sid) else {
+            let Some(view) = views.get_mut(&sid) else {
                 return err_frame(format!("no subscribed view for stream_id {sid}"));
             };
             match db.read(|eng| view.refresh(eng)) {
@@ -220,7 +253,7 @@ fn dispatch_frame<V: Vfs + Send + Sync + 'static>(
             }
         }
         WireOp::Profile => {
-            let sub_count = views.lock().expect("views lock").len() as u64;
+            let sub_count = active_subs.load(Ordering::Acquire);
             let profile = db.read(|eng| {
                 let ds = eng.dual_strata_stats();
                 ServerProfile {

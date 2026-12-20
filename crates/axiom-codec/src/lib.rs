@@ -21,7 +21,7 @@ pub use assertion::{
 };
 pub use atom::{TAG_BLOB_REF, decode_atom, encode_atom};
 pub use crc32c::{crc32c, crc32c_append};
-pub use cursor::{ByteReader, ByteWriter};
+pub use cursor::{ByteReader, ByteWriter, checked_vec_capacity};
 pub use error::CodecError;
 pub use format::{
     BlockDirEntry, BlockKind, SEG_FLAG_ARCHETYPE_PACKED, SEGMENT_FOOTER_LEN, SEGMENT_FOOTER_MAGIC,

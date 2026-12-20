@@ -352,6 +352,10 @@ impl<V: Vfs> AxiomEngine<V> {
         self.assertions.get(&aid)
     }
 
+    pub fn assertions_iter(&self) -> impl Iterator<Item = &Assertion> {
+        self.assertions.values()
+    }
+
     pub fn index(&self) -> &MultiAxisIndex {
         &self.index
     }
@@ -466,7 +470,9 @@ impl<V: Vfs> AxiomEngine<V> {
 
         self.assertions = retained_map;
         self.unsealed_assertions.clear();
+        let next_gen = self.index.generation().wrapping_add(1).max(1);
         self.index = MultiAxisIndex::rebuild_from_assertions(self.assertions.values(), &self.slots);
+        self.index.set_generation(next_gen);
         self.rebuild_all_frame_caches();
 
         let live_blobs = collect_live_blob_hashes(self.assertions.values());
@@ -517,8 +523,10 @@ impl<V: Vfs> AxiomEngine<V> {
             }
             if retained_map.len() != self.assertions.len() {
                 self.assertions = retained_map;
+                let next_gen = self.index.generation().wrapping_add(1).max(1);
                 self.index =
                     MultiAxisIndex::rebuild_from_assertions(self.assertions.values(), &self.slots);
+                self.index.set_generation(next_gen);
                 self.rebuild_all_frame_caches();
             }
         }
@@ -532,7 +540,9 @@ impl<V: Vfs> AxiomEngine<V> {
     /// Registers a declarative [`SlotKeySpec`] for `kind` and rebuilds indexes/caches.
     pub fn register_slot_key(&mut self, kind: KindId, spec: SlotKeySpec) {
         self.slots.register(kind, spec);
+        let next_gen = self.index.generation().wrapping_add(1).max(1);
         self.index = MultiAxisIndex::rebuild_from_assertions(self.assertions.values(), &self.slots);
+        self.index.set_generation(next_gen);
         self.rebuild_all_frame_caches();
     }
 
@@ -2138,7 +2148,10 @@ impl<V: Vfs> AxiomEngine<V> {
                     && let Some(cands) = self.index.slot.candidates_for(&key)
                 {
                     for &cand_id in cands {
-                        if self.is_active_in_cache(cand_id, &target_cache, target_valid_at) {
+                        if let Some(cand) = self.assertions.get(&cand_id)
+                            && self.is_active_in_cache(cand_id, &target_cache, target_valid_at)
+                            && intervals_conflict(cand.t_valid, old.t_valid, target_valid_at)
+                        {
                             new_supersedes.insert(cand_id);
                         }
                     }
@@ -3145,16 +3158,21 @@ impl<V: Vfs> AxiomEngine<V> {
 
         let first = &self.assertions[&all_ids[0]];
         let mut merged_bindings = first.bindings.clone();
-        let mut differing_roles = Vec::new();
-        for role in first.bindings.keys() {
-            if slot_roles.contains(role) {
-                continue;
+        let mut all_non_slot_roles = BTreeSet::new();
+        for id in all_ids {
+            for role in self.assertions[id].bindings.keys() {
+                if !slot_roles.contains(role) {
+                    all_non_slot_roles.insert(*role);
+                }
             }
+        }
+        let mut differing_roles = Vec::new();
+        for role in all_non_slot_roles {
             let all_equal = all_ids
                 .iter()
-                .all(|id| self.assertions[id].bindings.get(role) == first.bindings.get(role));
+                .all(|id| self.assertions[id].bindings.get(&role) == first.bindings.get(&role));
             if !all_equal {
-                differing_roles.push(*role);
+                differing_roles.push(role);
             }
         }
         let target_role = match differing_roles.as_slice() {
@@ -3270,16 +3288,21 @@ where
 
     let first = lookup(all_ids[0]);
     let mut merged_bindings = first.bindings.clone();
-    let mut differing_roles = Vec::new();
-    for role in first.bindings.keys() {
-        if slot_roles.contains(role) {
-            continue;
+    let mut all_non_slot_roles = BTreeSet::new();
+    for &id in all_ids {
+        for role in lookup(id).bindings.keys() {
+            if !slot_roles.contains(role) {
+                all_non_slot_roles.insert(*role);
+            }
         }
+    }
+    let mut differing_roles = Vec::new();
+    for role in all_non_slot_roles {
         let all_equal = all_ids
             .iter()
-            .all(|&id| lookup(id).bindings.get(role) == first.bindings.get(role));
+            .all(|&id| lookup(id).bindings.get(&role) == first.bindings.get(&role));
         if !all_equal {
-            differing_roles.push(*role);
+            differing_roles.push(role);
         }
     }
     let target_role = match differing_roles.as_slice() {

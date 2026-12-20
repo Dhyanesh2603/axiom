@@ -117,6 +117,7 @@ fn decode_identity_column(
 ) -> Result<Vec<Identity>, CodecError> {
     match reader.read_u8()? {
         0 => {
+            reader.checked_capacity(count, 16)?;
             let mut out = Vec::with_capacity(count);
             for _ in 0..count {
                 out.push(reader.read_identity()?);
@@ -126,10 +127,12 @@ fn decode_identity_column(
         1 => {
             let dict_len =
                 usize::try_from(reader.read_uvarint()?).map_err(|_| CodecError::LengthOverflow)?;
+            reader.checked_capacity(dict_len, 16)?;
             let mut dict = Vec::with_capacity(dict_len);
             for _ in 0..dict_len {
                 dict.push(reader.read_identity()?);
             }
+            reader.checked_capacity(count, 1)?;
             let mut out = Vec::with_capacity(count);
             for _ in 0..count {
                 let idx = usize::try_from(reader.read_uvarint()?)
@@ -173,10 +176,12 @@ fn decode_u32_dict_column(
 ) -> Result<Vec<u32>, CodecError> {
     let dict_len =
         usize::try_from(reader.read_uvarint()?).map_err(|_| CodecError::LengthOverflow)?;
+    reader.checked_capacity(dict_len, 4)?;
     let mut dict = Vec::with_capacity(dict_len);
     for _ in 0..dict_len {
         dict.push(reader.read_u32_le()?);
     }
+    reader.checked_capacity(count, 1)?;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let idx =
@@ -224,6 +229,7 @@ fn decode_utf8_column(
 ) -> Result<Vec<String>, CodecError> {
     match reader.read_u8()? {
         0 => {
+            reader.checked_capacity(count, 1)?;
             let mut out = Vec::with_capacity(count);
             for _ in 0..count {
                 let len = usize::try_from(reader.read_uvarint()?)
@@ -239,6 +245,7 @@ fn decode_utf8_column(
         1 => {
             let dict_len =
                 usize::try_from(reader.read_uvarint()?).map_err(|_| CodecError::LengthOverflow)?;
+            reader.checked_capacity(dict_len, 1)?;
             let mut dict = Vec::with_capacity(dict_len);
             for _ in 0..dict_len {
                 let len = usize::try_from(reader.read_uvarint()?)
@@ -249,6 +256,7 @@ fn decode_utf8_column(
                     .to_owned();
                 dict.push(s);
             }
+            reader.checked_capacity(count, 1)?;
             let mut out = Vec::with_capacity(count);
             for _ in 0..count {
                 let idx = usize::try_from(reader.read_uvarint()?)
@@ -609,10 +617,12 @@ pub fn decode_archetype_block(
     if count == 0 {
         return Err(CodecError::LengthOverflow);
     }
+    body.checked_capacity(count, 16)?;
     let kind_sym = SymbolId(body.read_u32_le()?);
     let kind = KindId::from_identity(symbols.resolve(kind_sym)?);
     let role_count =
         usize::try_from(body.read_uvarint()?).map_err(|_| CodecError::LengthOverflow)?;
+    body.checked_capacity(role_count, 5)?;
     let mut roles = Vec::with_capacity(role_count);
     let mut tags = Vec::with_capacity(role_count);
     let mut prev_sym: Option<u32> = None;
@@ -745,6 +755,7 @@ pub fn decode_archetype_block(
                 for _ in 0..count {
                     let len = usize::try_from(body.read_uvarint()?)
                         .map_err(|_| CodecError::LengthOverflow)?;
+                    body.checked_capacity(len, 4)?;
                     let mut vec = Vec::with_capacity(len);
                     for _ in 0..len {
                         let raw = f32::from_bits(body.read_u32_le()?);

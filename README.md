@@ -8,7 +8,7 @@ Axiom is a flagship systems-engineering project designed from first principles t
 | :--- | :--- |
 | **Core Paradigm** | Causal Hyper-Fabric (`Identity` + `N-ary Assertion` + `Composable Frame`) |
 | **Language** | Rust 1.100.1 (edition `2024`, zero external runtime dependencies) |
-| **Status** | **`v1.0.0` Shipped** — All 12 crates complete, **77/77 tests** + 1,000-seed crash sim + RGA/blob fault sim + Jepsen TCP partition tests passing |
+| **Status** | **`v1.0.1` Shipped** — All 12 crates complete, 22 swarm-audit fixes + 10 regression suites + `axiom studio` browser-verified web UI |
 | **Codebase Size** | **25,960 `.rs` lines** across 12 crates (+16,954 lines over `v0.1.0`) |
 | **Safety** | `#![forbid(unsafe_code)]` in `axiom-concurrency`, `axiom-query`, `axiom-net`, and `axiom-cluster` |
 | **License** | [MIT](LICENSE) · [Changelog](CHANGELOG.md) |
@@ -52,6 +52,7 @@ cargo run --release -p axiom-cli -- blob get <store-dir> <sha256_hex> <out_file>
 cargo run --release -p axiom-cli -- query <store-dir> 'FIND ?d, COUNT(?s), AVG(?a) IN "main" WHERE (kind: "sale", subject: ?s, dept: ?d, amount: ?a) GROUP BY ?d ORDER BY ?d ASC'
 cargo run --release -p axiom-cli -- repl <store-dir>
 cargo run --release -p axiom-cli -- serve <store-dir> --addr 127.0.0.1:7420
+cargo run --release -p axiom-cli -- studio <store-dir> --addr 127.0.0.1:7421 --demo
 cargo run --release -p axiom-cli -- sync <store-dir> 127.0.0.1:7420 main
 
 # Run deterministic crash, sync-fault, torn-tail & content-addressed merge-ID simulation
@@ -107,8 +108,8 @@ Measured on Windows (`rustc 1.100.1`, `stable-x86_64-pc-windows-gnullvm`):
 
 ```text
 axiom/
-├── Cargo.toml                  # Workspace manifest (v1.0.0, edition 2024, clippy::all)
-├── CHANGELOG.md                # Full release history (v0.1.0 → v1.0.0)
+├── Cargo.toml                  # Workspace manifest (v1.0.1, edition 2024, clippy::all)
+├── CHANGELOG.md                # Full release history (v0.1.0 → v1.0.1)
 ├── docs/                       # Formal specifications, roadmap & design plans (01–10)
 └── crates/
     ├── axiom-core/        (3,507 LOC)  # Formal model, WorkloadProfile, RGA sequences, FrameStack, VisibilityScope, meta

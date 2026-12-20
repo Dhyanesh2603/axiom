@@ -5,6 +5,22 @@ Every release maintains **zero external runtime dependencies** across all worksp
 
 ---
 
+## `v1.0.1` — Security/Correctness Hardening & Axiom Studio Web UI (2026-12-20)
+
+- **Swarm Audit & 22 Verified Fixes (`75b7874`, closes `#1`–`#6`):**
+  - **Round 1 (12 fixes):**
+    - *Critical:* HLC rollover/saturation + `Assertion::validate_local` rejection of `(u64::MAX, u32::MAX)` before WAL commit (`axiom-core`, `#1`); EBR `pin()` stores slot epoch under lock and `try_reclaim()` reads `global_epoch` before scanning (`axiom-concurrency`, `#2`).
+    - *High:* Checked preallocation (`ByteReader::checked_capacity`) across all codec, storage, and `.axview` checkpoint decoders (`axiom-codec`, `axiom-storage`, `axiom-query`, `#3`); `Transaction::project_document_with_lookup` preserving untouched base fields on partial supersession (`axiom-concurrency`, `#4`); monotonic `MultiAxisIndex::generation()` + `AssertionId` reconciliation in `IncrementalView::refresh` and checkpoint reload (`axiom-index`, `axiom-engine`, `axiom-query`, `#5`).
+    - *Medium/Low (`#6`):* RAII `LeaderReset` drop guard in `GroupCommitter` (`axiom-concurrency`); per-connection `IncrementalView` isolation with `ConnViewsGuard` & `AtomicU64` `active_subscriptions` plus `reap_finished_workers` (`axiom-net`); manifest commit ordering before WAL reset & `checked_add` segment-ID overflow error (`axiom-storage`); collision-free `sync_fid` selection & error-path `drop_frame` cleanup (`axiom-cluster`); union of non-slot roles in lattice merge (`axiom-core`, `axiom-engine`); `intervals_conflict` filter in `cherry_pick` (`axiom-engine`).
+  - **Round 2 (10 fixes):**
+    - *Critical:* Corrupt sole `.axman` manifest returns `Err(StorageError::CorruptManifest)` and refuses fresh bootstrap when `.axseg`/`.axwal` data exists (`axiom-storage`).
+    - *High:* Cross-frame `already_local` assertions folded into LCA cut in `sync_frames` and `sync_frame_over_tcp` to avoid `DuplicateAssertion` (`axiom-cluster`); iterative `EXPLAIN` parsing preventing stack overflow (`axiom-query`); resumable `read_wire_frame_with_poll` preserving partial TCP frame bytes across read timeouts (`axiom-net`).
+    - *Medium/Low:* Ground (0-variable) pattern multiplicity tracking in `PatternTrie` & WCOJ (`axiom-query`); `i128` `SUM` accumulator avoiding negative `Int64` clamping with `UInt64` (`axiom-query`); reject non-projected `ORDER BY` variables (`axiom-query`); strictly read-only `axiom verify` & `axiom inspect` via `Wal::inspect_readonly`, WAL-tail rejection, and live `.axblob` verification (`axiom-storage`, `axiom-cli`); verify `resp.stream_id == stream_id` in `AxiomClient::call` (`axiom-net`); `BlockKey::is_full_segment` preventing `(seg, 0, 0)` cache collision (`axiom-cache`).
+- **Regression Tests:** Added 10 new `audit_regression_tests.rs` integration suites across `axiom-cache`, `axiom-cli`, `axiom-cluster`, `axiom-codec`, `axiom-concurrency`, `axiom-core`, `axiom-engine`, `axiom-net`, `axiom-query`, and `axiom-storage`.
+- **Axiom Studio Web UI (`axiom studio`):** Zero-dependency HTTP/1.1 + self-contained dark-mode explorer (`crates/axiom-cli/src/studio.rs`) supporting `--demo` seeding (sales + cyclic graph), live dual-strata/profile cards, interactive AQL workbench with presets (`GROUP BY`/`AVG`, `EXPLAIN`, 3-cycle, invalid AQL), fact append form, and one-click segment compaction. Verified end-to-end in a live browser across all 9 checks with zero console/page errors.
+
+---
+
 ## `v1.0.0` — Flagship Production Release (2026-12-20)
 
 - **Workspace:** 12 crates, **25,960 `.rs` LOC**, **77/77 tests passing**, zero `clippy -D warnings` issues, clean `cargo fmt --check`.

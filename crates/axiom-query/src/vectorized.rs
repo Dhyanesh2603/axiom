@@ -97,8 +97,7 @@ pub fn evaluate_aggregates(batches: &[ColumnBatch], aggs: &[(AggFunc, usize)]) -
                 results.push(Atom::uint64(total));
             }
             AggFunc::Sum => {
-                let mut sum_i64 = 0i64;
-                let mut sum_u64 = 0u64;
+                let mut sum_i128 = 0i128;
                 let mut sum_f64 = 0.0f64;
                 let mut saw_u64 = false;
                 let mut saw_f64 = false;
@@ -107,12 +106,12 @@ pub fn evaluate_aggregates(batches: &[ColumnBatch], aggs: &[(AggFunc, usize)]) -
                     for &row_idx in &batch.selection {
                         match &col[row_idx] {
                             Atom::Lit(Literal::Int64(v)) => {
-                                sum_i64 = sum_i64.saturating_add(*v);
+                                sum_i128 = sum_i128.saturating_add(i128::from(*v));
                                 sum_f64 += *v as f64;
                             }
                             Atom::Lit(Literal::UInt64(v)) => {
                                 saw_u64 = true;
-                                sum_u64 = sum_u64.saturating_add(*v);
+                                sum_i128 = sum_i128.saturating_add(i128::from(*v));
                                 sum_f64 += *v as f64;
                             }
                             Atom::Lit(Literal::Float64(v)) => {
@@ -123,13 +122,7 @@ pub fn evaluate_aggregates(batches: &[ColumnBatch], aggs: &[(AggFunc, usize)]) -
                         }
                     }
                 }
-                if saw_f64 {
-                    results.push(Atom::float64(sum_f64));
-                } else if saw_u64 {
-                    results.push(Atom::uint64(sum_u64.saturating_add(sum_i64.max(0) as u64)));
-                } else {
-                    results.push(Atom::int64(sum_i64));
-                }
+                results.push(finalize_sum(sum_i128, sum_f64, saw_u64, saw_f64));
             }
             AggFunc::Avg => {
                 let mut sum_f64 = 0.0f64;
@@ -189,6 +182,26 @@ pub enum GroupedProjItem {
     Agg(AggFunc, usize),
 }
 
+fn finalize_sum(sum_i128: i128, sum_f64: f64, saw_u64: bool, saw_f64: bool) -> Atom {
+    if saw_f64 {
+        Atom::float64(sum_f64)
+    } else if saw_u64 {
+        if let Ok(u) = u64::try_from(sum_i128) {
+            Atom::uint64(u)
+        } else if let Ok(i) = i64::try_from(sum_i128) {
+            Atom::int64(i)
+        } else {
+            Atom::float64(sum_i128 as f64)
+        }
+    } else if let Ok(i) = i64::try_from(sum_i128) {
+        Atom::int64(i)
+    } else if sum_i128 > i128::from(i64::MAX) {
+        Atom::int64(i64::MAX)
+    } else {
+        Atom::int64(i64::MIN)
+    }
+}
+
 fn atom_as_f64(atom: &Atom) -> Option<f64> {
     match atom {
         Atom::Lit(Literal::Int64(v)) => Some(*v as f64),
@@ -224,20 +237,19 @@ pub fn evaluate_grouped_aggregates(
                 GroupedProjItem::Agg(func, col_idx) => match func {
                     AggFunc::Count => row.push(Atom::uint64(members.len() as u64)),
                     AggFunc::Sum => {
-                        let mut sum_i64 = 0i64;
-                        let mut sum_u64 = 0u64;
+                        let mut sum_i128 = 0i128;
                         let mut sum_f64 = 0.0f64;
                         let mut saw_u64 = false;
                         let mut saw_f64 = false;
                         for &(b_idx, row_idx) in &members {
                             match &batches[b_idx].columns[col_idx][row_idx] {
                                 Atom::Lit(Literal::Int64(v)) => {
-                                    sum_i64 = sum_i64.saturating_add(*v);
+                                    sum_i128 = sum_i128.saturating_add(i128::from(*v));
                                     sum_f64 += *v as f64;
                                 }
                                 Atom::Lit(Literal::UInt64(v)) => {
                                     saw_u64 = true;
-                                    sum_u64 = sum_u64.saturating_add(*v);
+                                    sum_i128 = sum_i128.saturating_add(i128::from(*v));
                                     sum_f64 += *v as f64;
                                 }
                                 Atom::Lit(Literal::Float64(v)) => {
@@ -247,13 +259,7 @@ pub fn evaluate_grouped_aggregates(
                                 _ => {}
                             }
                         }
-                        if saw_f64 {
-                            row.push(Atom::float64(sum_f64));
-                        } else if saw_u64 {
-                            row.push(Atom::uint64(sum_u64.saturating_add(sum_i64.max(0) as u64)));
-                        } else {
-                            row.push(Atom::int64(sum_i64));
-                        }
+                        row.push(finalize_sum(sum_i128, sum_f64, saw_u64, saw_f64));
                     }
                     AggFunc::Avg => {
                         let mut sum_f64 = 0.0f64;

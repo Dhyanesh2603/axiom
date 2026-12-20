@@ -83,38 +83,51 @@ impl HlcClock {
     }
 
     /// Advances the clock strictly beyond the previous timestamp given a wall-clock reading.
+    ///
+    /// Rolls over `logical == u32::MAX` into `physical_ms + 1` (saturating at `(u64::MAX, u32::MAX)`
+    /// rather than panicking on untrusted boundary timestamps).
     pub fn tick(&mut self, wall_ms: u64) -> HlcTimestamp {
         let next = if wall_ms > self.last.physical_ms {
             HlcTimestamp::new(wall_ms, 0, self.node_id)
+        } else if let Some(log) = self.last.logical.checked_add(1) {
+            HlcTimestamp::new(self.last.physical_ms, log, self.node_id)
+        } else if let Some(phys) = self.last.physical_ms.checked_add(1) {
+            HlcTimestamp::new(phys, 0, self.node_id)
         } else {
-            HlcTimestamp::new(
-                self.last.physical_ms,
-                self.last
-                    .logical
-                    .checked_add(1)
-                    .expect("hlc logical overflow"),
-                self.node_id,
-            )
+            HlcTimestamp::new(u64::MAX, u32::MAX, self.node_id)
         };
         self.last = next;
         next
     }
 
     /// Merges a remote timestamp with the local wall-clock reading and advances strictly past both.
+    ///
+    /// Rolls over `logical == u32::MAX` into `physical_ms + 1` (saturating at `(u64::MAX, u32::MAX)`
+    /// instead of panicking on malformed peer or recovered WAL timestamps).
     pub fn observe(&mut self, remote: HlcTimestamp, wall_ms: u64) -> HlcTimestamp {
         let max_phys = self.last.physical_ms.max(remote.physical_ms).max(wall_ms);
-        let logical = if max_phys == self.last.physical_ms && max_phys == remote.physical_ms {
-            self.last.logical.max(remote.logical).checked_add(1)
+        let base_logical = if max_phys == self.last.physical_ms && max_phys == remote.physical_ms {
+            Some(self.last.logical.max(remote.logical))
         } else if max_phys == self.last.physical_ms {
-            self.last.logical.checked_add(1)
+            Some(self.last.logical)
         } else if max_phys == remote.physical_ms {
-            remote.logical.checked_add(1)
+            Some(remote.logical)
         } else {
-            Some(0)
-        }
-        .expect("hlc logical overflow");
+            None
+        };
 
-        let next = HlcTimestamp::new(max_phys, logical, self.node_id);
+        let next = match base_logical {
+            None => HlcTimestamp::new(max_phys, 0, self.node_id),
+            Some(log) => {
+                if let Some(next_log) = log.checked_add(1) {
+                    HlcTimestamp::new(max_phys, next_log, self.node_id)
+                } else if let Some(next_phys) = max_phys.checked_add(1) {
+                    HlcTimestamp::new(next_phys, 0, self.node_id)
+                } else {
+                    HlcTimestamp::new(u64::MAX, u32::MAX, self.node_id)
+                }
+            }
+        };
         self.last = next;
         next
     }

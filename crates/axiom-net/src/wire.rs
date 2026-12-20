@@ -147,6 +147,99 @@ pub fn write_wire_frame<W: Write>(writer: &mut W, frame: &WireFrame) -> Result<(
 pub fn read_wire_frame<R: Read>(reader: &mut R) -> Result<WireFrame, NetError> {
     let mut header = [0u8; HEADER_LEN];
     reader.read_exact(&mut header)?;
+    read_wire_frame_after_header(
+        reader,
+        header,
+        None::<(&dyn Fn() -> bool, std::time::Instant)>,
+    )
+}
+
+/// Reads and CRC32C-verifies one [`WireFrame`] with clean idle polling before byte 0.
+///
+/// Once at least 1 byte of a frame header has been received, timeouts do NOT discard partial
+/// bytes; reading continues until the entire frame completes, `should_stop()` becomes true,
+/// or `frame_timeout` elapses (returning `Err` so the caller closes the connection cleanly).
+pub fn read_wire_frame_with_poll<R: Read>(
+    reader: &mut R,
+    should_stop: impl Fn() -> bool,
+    frame_timeout: std::time::Duration,
+) -> Result<Option<WireFrame>, NetError> {
+    let mut header = [0u8; HEADER_LEN];
+    let mut deadline = None;
+    let mut offset = 0usize;
+    while offset < HEADER_LEN {
+        match reader.read(&mut header[offset..]) {
+            Ok(0) => {
+                return Err(NetError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading AXNP header",
+                )));
+            }
+            Ok(n) => {
+                if offset == 0 {
+                    deadline = Some(std::time::Instant::now() + frame_timeout);
+                }
+                offset += n;
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                if offset == 0 {
+                    return Ok(None);
+                }
+                if should_stop() || deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    return Err(NetError::Io(e));
+                }
+            }
+            Err(e) => return Err(NetError::Io(e)),
+        }
+    }
+    let dl = deadline.unwrap_or_else(|| std::time::Instant::now() + frame_timeout);
+    let stop_ref: &dyn Fn() -> bool = &should_stop;
+    read_wire_frame_after_header(reader, header, Some((stop_ref, dl))).map(Some)
+}
+
+fn read_exact_with_deadline<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8],
+    poll: Option<(&dyn Fn() -> bool, std::time::Instant)>,
+) -> Result<(), NetError> {
+    let Some((should_stop, deadline)) = poll else {
+        reader.read_exact(buf)?;
+        return Ok(());
+    };
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        match reader.read(&mut buf[offset..]) {
+            Ok(0) => {
+                return Err(NetError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading AXNP frame body",
+                )));
+            }
+            Ok(n) => offset += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                if should_stop() || std::time::Instant::now() >= deadline {
+                    return Err(NetError::Io(e));
+                }
+            }
+            Err(e) => return Err(NetError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+fn read_wire_frame_after_header<R: Read>(
+    reader: &mut R,
+    header: [u8; HEADER_LEN],
+    poll: Option<(&dyn Fn() -> bool, std::time::Instant)>,
+) -> Result<WireFrame, NetError> {
     if header[0..4] != WIRE_MAGIC {
         return Err(NetError::Protocol("invalid AXNP wire magic".to_owned()));
     }
@@ -167,10 +260,10 @@ pub fn read_wire_frame<R: Read>(reader: &mut R) -> Result<WireFrame, NetError> {
 
     let mut payload = vec![0u8; payload_len];
     if payload_len > 0 {
-        reader.read_exact(&mut payload)?;
+        read_exact_with_deadline(reader, &mut payload, poll)?;
     }
     let mut crc_bytes = [0u8; 4];
-    reader.read_exact(&mut crc_bytes)?;
+    read_exact_with_deadline(reader, &mut crc_bytes, poll)?;
     let stored_crc = u32::from_le_bytes(crc_bytes);
 
     let mut crc_buf = Vec::with_capacity(HEADER_LEN + payload_len);

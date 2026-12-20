@@ -511,6 +511,12 @@ impl PatternTrie {
 
     /// Inserts a single tuple into the trie in `O(depth * log degree)`.
     pub fn insert_tuple(&mut self, tuple: &[Atom]) {
+        if self.var_positions.is_empty() {
+            if tuple.is_empty() {
+                self.total_tuples += 1;
+            }
+            return;
+        }
         if tuple.is_empty() {
             return;
         }
@@ -520,6 +526,13 @@ impl PatternTrie {
 
     /// Decrements a tuple's multiplicity and prunes empty branches bottom-up.
     pub fn remove_tuple(&mut self, tuple: &[Atom]) -> bool {
+        if self.var_positions.is_empty() {
+            if tuple.is_empty() && self.total_tuples > 0 {
+                self.total_tuples -= 1;
+                return true;
+            }
+            return false;
+        }
         if tuple.is_empty() {
             return false;
         }
@@ -590,7 +603,16 @@ fn run_leapfrog_on_tries(tries: &[&PatternTrie], var_count: usize) -> Vec<Vec<At
     let mut out = Vec::new();
     let mut current_binding: Vec<Atom> = Vec::with_capacity(var_count);
     let mut active_levels: Vec<Option<&TrieLevel>> = tries.iter().map(|t| Some(&t.root)).collect();
-    let mut leaf_mults: Vec<usize> = vec![1; tries.len()];
+    let mut leaf_mults: Vec<usize> = tries
+        .iter()
+        .map(|t| {
+            if t.var_positions.is_empty() {
+                t.total_tuples
+            } else {
+                1
+            }
+        })
+        .collect();
 
     leapfrog_recurse(
         0,

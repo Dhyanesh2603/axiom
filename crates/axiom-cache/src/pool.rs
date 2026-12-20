@@ -9,12 +9,13 @@ use crate::s3fifo::{CacheStats, S3FifoCache};
 /// Default buffer-pool memory budget: 16 MiB.
 pub const DEFAULT_CACHE_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 
-/// Cache key identifying a byte range inside an immutable `.axseg` segment file.
+/// Cache key identifying either a full immutable `.axseg` segment or a block slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockKey {
     pub segment_id: u64,
     pub block_offset: u64,
     pub block_len: u32,
+    pub is_full_segment: bool,
 }
 
 /// Public snapshot of buffer-pool telemetry.
@@ -46,6 +47,7 @@ impl<V: Vfs> BufferPool<V> {
             segment_id,
             block_offset: 0,
             block_len: 0,
+            is_full_segment: true,
         };
         if let Some(hit) = self.cache.lock().expect("buffer pool lock").get(&key) {
             return Ok(Arc::clone(hit));
@@ -73,6 +75,7 @@ impl<V: Vfs> BufferPool<V> {
             segment_id,
             block_offset,
             block_len,
+            is_full_segment: false,
         };
         if let Some(hit) = self.cache.lock().expect("buffer pool lock").get(&key) {
             return Ok(Arc::clone(hit));

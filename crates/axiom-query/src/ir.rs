@@ -269,10 +269,31 @@ pub fn lower_to_ir(stmt: &QueryStmt) -> Result<LogicalPlan, QueryError> {
                         order.var
                     )));
                 }
-                if matches!(projection, IrProjection::Aggregates(_)) {
-                    return Err(QueryError::Validation(
-                        "ORDER BY is not supported on aggregate queries".to_owned(),
-                    ));
+                match &projection {
+                    IrProjection::Aggregates(_) => {
+                        return Err(QueryError::Validation(
+                            "ORDER BY is not supported on aggregate queries".to_owned(),
+                        ));
+                    }
+                    IrProjection::Vars(vars) => {
+                        if !vars.contains(&order.var) {
+                            return Err(QueryError::Validation(format!(
+                                "ORDER BY variable '?{}' must appear in FIND projection",
+                                order.var
+                            )));
+                        }
+                    }
+                    IrProjection::Grouped { items, .. } => {
+                        let projected = items
+                            .iter()
+                            .any(|item| matches!(item, ProjectionItem::Var(v) if v == &order.var));
+                        if !projected {
+                            return Err(QueryError::Validation(format!(
+                                "ORDER BY variable '?{}' must appear in FIND projection",
+                                order.var
+                            )));
+                        }
+                    }
                 }
             }
 

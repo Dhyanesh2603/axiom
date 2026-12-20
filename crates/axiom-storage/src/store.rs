@@ -110,6 +110,16 @@ impl<V: Vfs> StorageManager<V> {
                 m
             }
             None => {
+                let existing_data = vfs
+                    .list_dir()?
+                    .into_iter()
+                    .any(|n| n.ends_with(".axseg") || n.ends_with(".axwal"));
+                if existing_data {
+                    return Err(StorageError::CorruptManifest(
+                        "missing .axman manifest in directory containing existing .axseg/.axwal data"
+                            .to_owned(),
+                    ));
+                }
                 let m = Manifest::initial(db_id);
                 write_manifest(&vfs, &m)?;
                 m
@@ -277,14 +287,16 @@ impl<V: Vfs> StorageManager<V> {
         next_manifest.generation = next_manifest.generation.checked_add(1).unwrap_or(1);
         next_manifest.checkpoint_lsn = checkpoint_lsn;
         next_manifest.wal_epoch = next_epoch;
-        next_manifest.next_segment_id = seg_id.checked_add(1).unwrap_or(seg_id + 1);
+        next_manifest.next_segment_id = seg_id
+            .checked_add(1)
+            .ok_or_else(|| StorageError::CorruptManifest("segment id overflow".to_owned()))?;
         next_manifest.segments.push(seg_id);
         next_manifest.frames = frames;
 
         write_manifest(&self.vfs, &next_manifest)?;
+        self.manifest = next_manifest;
         self.wal
             .reset_after_checkpoint(next_epoch, checkpoint_lsn)?;
-        self.manifest = next_manifest;
         Ok(seg_id)
     }
 
@@ -315,7 +327,9 @@ impl<V: Vfs> StorageManager<V> {
                 retained_assertions,
                 DEFAULT_BLOCK_TARGET_ENTRIES,
             )?;
-            next_manifest.next_segment_id = seg_id.checked_add(1).unwrap_or(seg_id + 1);
+            next_manifest.next_segment_id = seg_id
+                .checked_add(1)
+                .ok_or_else(|| StorageError::CorruptManifest("segment id overflow".to_owned()))?;
             next_manifest.segments = vec![seg_id];
             Some(seg_id)
         };
@@ -328,6 +342,7 @@ impl<V: Vfs> StorageManager<V> {
         next_manifest.frames = frames;
 
         write_manifest(&self.vfs, &next_manifest)?;
+        self.manifest = next_manifest;
         self.wal
             .reset_after_checkpoint(next_epoch, checkpoint_lsn)?;
 
@@ -337,7 +352,6 @@ impl<V: Vfs> StorageManager<V> {
         }
         let _ = self.vfs.sync_dir();
 
-        self.manifest = next_manifest;
         Ok((new_seg_id, old_segments))
     }
 
@@ -542,6 +556,7 @@ fn decode_merge_payload(
     let target_id = FrameId::from_identity(reader.read_identity()?);
     let imported_len =
         usize::try_from(reader.read_uvarint()?).map_err(|_| CodecError::LengthOverflow)?;
+    reader.checked_capacity(imported_len, 16)?;
     let mut imported_ids = Vec::with_capacity(imported_len);
     for _ in 0..imported_len {
         imported_ids.push(AssertionId::from_identity(reader.read_identity()?));

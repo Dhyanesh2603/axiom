@@ -120,6 +120,53 @@ impl<V: Vfs> Wal<V> {
         Ok((wal, recovery))
     }
 
+    /// Strictly read-only WAL inspection: never creates or truncates `axiom.axwal`.
+    /// Returns `Ok(None)` if no WAL file exists, or `Ok(Some(recovery))` with
+    /// `truncated_bytes > 0` whenever a torn/corrupt tail is present.
+    pub fn inspect_readonly(vfs: &V, db_id: Identity) -> Result<Option<WalRecovery>, StorageError> {
+        if !vfs.exists(WAL_FILENAME) {
+            return Ok(None);
+        }
+        let data = vfs.read_all(WAL_FILENAME)?;
+        if data.len() < WAL_HEADER_LEN {
+            return Err(StorageError::CorruptWal(format!(
+                "WAL shorter than header: {} < {WAL_HEADER_LEN}",
+                data.len()
+            )));
+        }
+        let header = WalHeader::decode(&data[..WAL_HEADER_LEN])?;
+        if header.db_id != db_id {
+            return Err(StorageError::DbIdMismatch {
+                expected: db_id.to_string(),
+                found: header.db_id.to_string(),
+            });
+        }
+
+        let mut offset = WAL_HEADER_LEN;
+        let mut records = Vec::new();
+        let mut last_lsn = 0u64;
+        while offset < data.len() {
+            match WalRecord::decode(&data[offset..]) {
+                Ok((record, consumed)) => {
+                    if !records.is_empty() && record.lsn <= last_lsn {
+                        break;
+                    }
+                    last_lsn = record.lsn;
+                    offset += consumed;
+                    records.push(record);
+                }
+                Err(_) => break,
+            }
+        }
+        let truncated_bytes = data.len().saturating_sub(offset);
+        Ok(Some(WalRecovery {
+            header,
+            records,
+            last_lsn,
+            truncated_bytes,
+        }))
+    }
+
     pub const fn wal_epoch(&self) -> u32 {
         self.wal_epoch
     }

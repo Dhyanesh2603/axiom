@@ -100,6 +100,38 @@ impl<'a> ByteReader<'a> {
             Err(CodecError::TrailingBytes(rem))
         }
     }
+
+    /// Validates that `count` elements of at least `min_elem_bytes` fit in `remaining()`.
+    /// Protects `Vec::with_capacity` against OOM aborts on crafted lengths/counts.
+    pub fn checked_capacity(
+        &self,
+        count: usize,
+        min_elem_bytes: usize,
+    ) -> Result<usize, CodecError> {
+        let needed = count
+            .checked_mul(min_elem_bytes)
+            .ok_or(CodecError::LengthOverflow)?;
+        let remaining = self.remaining();
+        if needed > remaining {
+            return Err(CodecError::UnexpectedEof { needed, remaining });
+        }
+        Ok(count)
+    }
+}
+
+/// Validates that `count` elements of at least `min_elem_bytes` fit within `remaining`.
+pub fn checked_vec_capacity(
+    count: usize,
+    min_elem_bytes: usize,
+    remaining: usize,
+) -> Result<usize, CodecError> {
+    let needed = count
+        .checked_mul(min_elem_bytes)
+        .ok_or(CodecError::LengthOverflow)?;
+    if needed > remaining {
+        return Err(CodecError::UnexpectedEof { needed, remaining });
+    }
+    Ok(count)
 }
 
 /// Canonical little-endian byte writer.

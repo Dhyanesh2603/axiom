@@ -940,16 +940,21 @@ impl MemoryFabric {
 
         let first = &self.assertions[&all_ids[0]];
         let mut merged_bindings = first.bindings.clone();
-        let mut differing_roles = Vec::new();
-        for role in first.bindings.keys() {
-            if slot_roles.contains(role) {
-                continue;
+        let mut all_non_slot_roles = BTreeSet::new();
+        for id in all_ids {
+            for role in self.assertions[id].bindings.keys() {
+                if !slot_roles.contains(role) {
+                    all_non_slot_roles.insert(*role);
+                }
             }
+        }
+        let mut differing_roles = Vec::new();
+        for role in all_non_slot_roles {
             let all_equal = all_ids
                 .iter()
-                .all(|id| self.assertions[id].bindings.get(role) == first.bindings.get(role));
+                .all(|id| self.assertions[id].bindings.get(&role) == first.bindings.get(&role));
             if !all_equal {
-                differing_roles.push(*role);
+                differing_roles.push(role);
             }
         }
         let target_role = match differing_roles.as_slice() {

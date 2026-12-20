@@ -62,21 +62,20 @@ impl EpochCollector {
 
     /// Pins the calling execution scope to the current global epoch.
     pub fn pin(&self) -> EpochGuard {
-        let slot = {
-            let mut slots = self.slots.lock().expect("ebr slots lock");
-            if let Some(existing) = slots
-                .iter()
-                .find(|s| s.epoch.load(Ordering::Acquire) == INACTIVE_EPOCH)
-            {
-                Arc::clone(existing)
-            } else {
-                let s = Arc::new(ParticipantSlot::new());
-                slots.push(Arc::clone(&s));
-                s
-            }
+        let mut slots = self.slots.lock().expect("ebr slots lock");
+        let slot = if let Some(existing) = slots
+            .iter()
+            .find(|s| s.epoch.load(Ordering::Acquire) == INACTIVE_EPOCH)
+        {
+            Arc::clone(existing)
+        } else {
+            let s = Arc::new(ParticipantSlot::new());
+            slots.push(Arc::clone(&s));
+            s
         };
         let pinned_epoch = self.global_epoch.load(Ordering::SeqCst);
         slot.epoch.store(pinned_epoch, Ordering::SeqCst);
+        drop(slots);
         EpochGuard { slot, pinned_epoch }
     }
 
@@ -94,6 +93,9 @@ impl EpochCollector {
     /// Advances the global epoch and drops every retired object strictly older than
     /// the minimum active guard epoch (or all retired objects if no guards are active).
     pub fn try_reclaim(&self) -> usize {
+        // Load `current` BEFORE scanning participant slots so no guard pinned at
+        // an epoch < `current` after the scan can observe a premature reclamation.
+        let current = self.global_epoch.load(Ordering::SeqCst);
         let min_active = {
             let slots = self.slots.lock().expect("ebr slots lock");
             slots
@@ -102,8 +104,7 @@ impl EpochCollector {
                 .min()
                 .unwrap_or(INACTIVE_EPOCH)
         };
-        let current = self.global_epoch.load(Ordering::SeqCst);
-        let safe_cutoff = min_active.min(current.saturating_add(1));
+        let safe_cutoff = min_active.min(current);
 
         let mut to_drop = Vec::new();
         {

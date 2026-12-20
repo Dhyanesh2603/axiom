@@ -149,6 +149,7 @@ pub fn decode_atom(reader: &mut ByteReader<'_>) -> Result<Atom, CodecError> {
         TAG_VEC_F32 => {
             let count =
                 usize::try_from(reader.read_uvarint()?).map_err(|_| CodecError::LengthOverflow)?;
+            reader.checked_capacity(count, 4)?;
             let mut out = Vec::with_capacity(count);
             for _ in 0..count {
                 let raw = f32::from_bits(reader.read_u32_le()?);

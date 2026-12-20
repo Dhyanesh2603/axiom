@@ -268,7 +268,10 @@ pub fn read_segment<V: Vfs>(vfs: &V, segment_id: u64) -> Result<LoadedSegment, S
     let mut pos = SEGMENT_HEADER_LEN;
     let mut blocks_read = 0u64;
     let mut block_dir = Vec::new();
-    let mut assertions = Vec::with_capacity(usize::try_from(footer.assertion_count).unwrap_or(0));
+    let cap = usize::try_from(footer.assertion_count)
+        .unwrap_or(0)
+        .min(sym_offset.saturating_sub(SEGMENT_HEADER_LEN) / 16);
+    let mut assertions = Vec::with_capacity(cap);
 
     if header.format_version == SEGMENT_FORMAT_VERSION_V2 {
         let dir_offset =

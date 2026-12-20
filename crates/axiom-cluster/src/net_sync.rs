@@ -58,7 +58,7 @@ pub fn sync_frame_over_tcp<V: Vfs>(
     let fetched = client
         .fetch_bucket_assertions(frame_id, bucket_mask)
         .map_err(|e| format!("fetch buckets: {e}"))?;
-    let mut missing: Vec<Assertion> = fetched
+    let missing: Vec<Assertion> = fetched
         .into_iter()
         .filter(|a| !local_ids.contains(&a.aid))
         .collect();
@@ -69,34 +69,57 @@ pub fn sync_frame_over_tcp<V: Vfs>(
             resolutions_created: 0,
         });
     }
-    missing.sort_by_key(|a| (a.t_assert, a.aid));
-    let transferred_assertions = missing.len();
+    let mut genuinely_new: Vec<Assertion> = Vec::new();
+    let mut already_local_ids: BTreeSet<AssertionId> = BTreeSet::new();
+    for a in missing {
+        if local.get_assertion(a.aid).is_some() {
+            already_local_ids.insert(a.aid);
+        } else {
+            genuinely_new.push(a);
+        }
+    }
+    genuinely_new.sort_by_key(|a| (a.t_assert, a.aid));
+    let transferred_assertions = genuinely_new.len();
 
     // Build exact local ancestor cut needed by the imported batch without shipping all remote IDs.
-    let mut lca_seeds = BTreeSet::new();
-    for a in &missing {
+    // Fold already-local assertions from other frames into the cut so we inherit them without
+    // triggering DuplicateAssertion on append_batch.
+    let mut lca_seeds: BTreeSet<AssertionId> = already_local_ids;
+    for a in &genuinely_new {
         for &p in a.supersedes.iter().chain(a.causes.iter()) {
-            if local_ids.contains(&p) {
+            if local_ids.contains(&p) || local.get_assertion(p).is_some() {
                 lca_seeds.insert(p);
             }
         }
     }
     let lca_frontier = local.index().causal.frontier_of(&lca_seeds);
 
-    let seq = TCP_SYNC_SEQ.fetch_add(1, Ordering::Relaxed);
-    let sync_fid = FrameId::from_label(&format!("frame:tcp-sync:{seq}"));
+    let sync_fid = loop {
+        let seq = TCP_SYNC_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = FrameId::from_label(&format!("frame:tcp-sync:{seq}"));
+        if local.get_frame(candidate).is_none() {
+            break candidate;
+        }
+    };
     let staging_policy = PolicyId::from_label("policy:cluster-staging-coexist");
     local.define_policy(staging_policy, ResolutionPolicy::Coexist);
     local
         .fork_at_cut(sync_fid, lca_frontier, staging_policy)
         .map_err(|e| format!("fork_at_cut: {e}"))?;
-    local
-        .append_batch(sync_fid, &missing)
-        .map_err(|e| format!("stage append_batch: {e}"))?;
+    if !genuinely_new.is_empty()
+        && let Err(e) = local.append_batch(sync_fid, &genuinely_new)
+    {
+        let _ = local.drop_frame(sync_fid);
+        return Err(format!("stage append_batch: {e}"));
+    }
     let actor = Identity::from_label("axiom:tcp-sync");
-    let merge_report = local
-        .merge(frame_id, sync_fid, actor)
-        .map_err(|e| format!("merge synced frame: {e}"))?;
+    let merge_report = match local.merge(frame_id, sync_fid, actor) {
+        Ok(report) => report,
+        Err(e) => {
+            let _ = local.drop_frame(sync_fid);
+            return Err(format!("merge synced frame: {e}"));
+        }
+    };
     local
         .drop_frame(sync_fid)
         .map_err(|e| format!("drop staging frame: {e}"))?;
