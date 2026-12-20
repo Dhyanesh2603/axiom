@@ -9,6 +9,7 @@ mod query;
 mod repl;
 mod serve;
 mod sim;
+mod studio;
 mod sync;
 mod verify;
 
@@ -27,6 +28,7 @@ fn print_usage() {
     eprintln!("  axiom query <dir> \"<AQL>\" [--db-id <label>]");
     eprintln!("  axiom repl <dir> [--db-id <label>]");
     eprintln!("  axiom serve <dir> [--addr 127.0.0.1:7420] [--db-id <label>]");
+    eprintln!("  axiom studio <dir> [--addr 127.0.0.1:7421] [--db-id <label>] [--demo]");
     eprintln!("  axiom sync <dir> <remote_addr> <frame> [--db-id <label>]");
     eprintln!("  axiom bench [--count <n>] [--mode mem|os]");
     eprintln!("  axiom sim [--seeds <n>] [--steps <n>]");
@@ -127,6 +129,17 @@ fn run() -> Result<(), String> {
                 .unwrap_or_else(|| "127.0.0.1:7420".to_owned());
             let db_id_label = parse_flag_value(&args[2..], "--db-id")?;
             serve::run_serve(dir, &addr, db_id_label.as_deref())
+        }
+        "studio" => {
+            let dir = args.get(1).ok_or_else(|| {
+                "usage: axiom studio <dir> [--addr 127.0.0.1:7421] [--db-id <label>] [--demo]"
+                    .to_owned()
+            })?;
+            let addr = parse_flag_value(&args[2..], "--addr")?
+                .unwrap_or_else(|| "127.0.0.1:7421".to_owned());
+            let db_id_label = parse_flag_value(&args[2..], "--db-id")?;
+            let demo = args[2..].iter().any(|a| a == "--demo");
+            studio::run_studio(dir, &addr, db_id_label.as_deref(), demo)
         }
         "query" => {
             let dir = args

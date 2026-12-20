@@ -19,7 +19,7 @@ fn cli_bench_mem_succeeds() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("Axiom v1.0.0 Benchmarks (MemVfs, count=200)"));
+    assert!(stdout.contains("Axiom v1.0.1 Benchmarks (MemVfs, count=200)"));
     assert!(stdout.contains("seal_segment"));
     assert!(stdout.contains("sequence_rga_edit"));
     assert!(stdout.contains("blob_cas_put_get"));
@@ -216,7 +216,7 @@ fn cli_inspect_and_verify_real_store() {
         String::from_utf8_lossy(&repl_out.stderr)
     );
     let r_stdout = String::from_utf8_lossy(&repl_out.stdout);
-    assert!(r_stdout.contains("Axiom REPL v1.0.0"), "stdout: {r_stdout}");
+    assert!(r_stdout.contains("Axiom REPL v1.0.1"), "stdout: {r_stdout}");
     assert!(r_stdout.contains("assertions=6"), "stdout: {r_stdout}");
     assert!(r_stdout.contains("UInt64(6)"), "stdout: {r_stdout}");
 

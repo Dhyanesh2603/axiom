@@ -1,4 +1,4 @@
-//! `axiom bench [--count <n>] [--mode mem|os]` — Axiom v1.0.0 throughput & latency benchmarks.
+//! `axiom bench [--count <n>] [--mode mem|os]` — Axiom throughput & latency benchmarks.
 
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -673,7 +673,10 @@ fn run_bench_with_vfs<V: Vfs>(vfs: V, mode_name: &str, count: usize) -> Result<(
     let tcp_sync_elapsed = tcp_sync_start.elapsed();
     tcp_server.shutdown();
 
-    println!("=== Axiom v1.0.0 Benchmarks ({mode_name}, count={count}) ===");
+    println!(
+        "=== Axiom v{} Benchmarks ({mode_name}, count={count}) ===",
+        env!("CARGO_PKG_VERSION")
+    );
     println!(
         "  append (single)    : {:>6} ops in {:>8.2} ms ({:>10.0} ops/s, {:>8.1} us/op)",
         single_count,
