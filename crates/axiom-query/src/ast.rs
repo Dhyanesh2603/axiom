@@ -1,6 +1,7 @@
 //! Typed Abstract Syntax Tree (AST) for AQL (Axiom Query Language).
 
 use axiom_core::Atom;
+use axiom_index::DistanceMetric;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueryStmt {
@@ -20,6 +21,22 @@ pub enum QueryStmt {
     Timeline {
         entity_label: String,
         frame: String,
+    },
+    Similar {
+        /// Canonical `f32::to_bits()` vector elements to preserve `Eq`.
+        query_bits: Vec<u32>,
+        top_k: usize,
+        frame: String,
+        target: Option<(String, String)>,
+        metric: DistanceMetric,
+    },
+    Reach {
+        kind: String,
+        parent_role: String,
+        child_role: String,
+        start: Atom,
+        frame: String,
+        max_depth: usize,
     },
     Explain(Box<QueryStmt>),
 }

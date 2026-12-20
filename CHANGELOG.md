@@ -5,6 +5,17 @@ Every release maintains **zero external runtime dependencies** across all worksp
 
 ---
 
+## `v1.1.0` — Competitive Upgrades: Incremental Grouped Aggregates, HNSW, AQL `REACH`/`SIMILAR`, Studio v2 & CI (2026-12-20)
+
+- **Workspace:** 12 crates, **31,217 `.rs` lines**, **117/117 unique tests passing**, zero `clippy -D warnings` issues, clean `cargo fmt --check`, cross-platform CI (`.github/workflows/ci.yml`: `ubuntu-latest` + `windows-latest`).
+- **Gap #1 (vs. Feldera/DBSP) — `IncrementalAggView` (`axiom-query`):** Continuous Z-set grouped and ungrouped `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` views with `BTreeMap` multisets preventing catastrophic float cancellation under retractions, `i128` mixed-int sums, and `index_epoch` rebuild/reopen reconciliation. Measured **30,430–36,703 ref/s (27.2–32.9 µs/delta)** — **24–34× faster** than full `aql_group_by_avg`.
+- **Gap #2 (vs. CozoDB) — Pure-Rust Multi-Layer HNSW + AQL `SIMILAR` (`axiom-index`, `axiom-engine`, `axiom-query`):** Deterministic HNSW graph (`M=16`, `M_max0=32`, `ef_construction=96`, `ef_search=128`, Algorithm 4 diversity heuristic, pre-normalized unit vectors for sqrt-free cosine routing) with Frame-aware filtering and exact fallback, plus `SIMILAR [...] TOP k [IN "frame"] [KIND "k" ROLE "r"] [METRIC COSINE|EUCLIDEAN]`. Measured **10,527 q/s (95.0 µs/q, `MemVfs`)** and **`recall@10 = 1.000`** on 1,000 × 32-d vectors (`build=447.5 ms` after unit-norm optimization, down from `1,281.3 ms`).
+- **Gap #3 (vs. Dolt/TerminusDB/TypeDB) — Recursive AQL `REACH` & Structured `DIFF` (`axiom-query`, `axiom-cli`, `axiom-net`):** Cycle-safe BFS `REACH(kind, parent_role, child_role, start [IN "frame"] [MAX depth])` (**14,680–15,983 q/s** on 200-node cyclic graph) and shared `describe_frame_diff` emitting assertion-level `added`/`retracted`/`superseded`/`removed` rows in CLI `query`, `repl`, TCP `AXNP`, and Studio.
+- **Gap #4 (vs. DoltHub/TerminusDB UI) — Axiom Studio v2 (`axiom-cli`):** Added `GET /api/frames`, `POST /api/fork`, `POST /api/pin`, `POST /api/merge`, `POST /api/retract`, optional `frame` on `/api/append`, color-coded `DIFF` delta tables, presets for `REACH`/`SIMILAR`/`DIFF`, demo 4-d embeddings, and a pre-forked diverged `feature` branch. Verified via 14 loopback HTTP security + functional integration checks (all PR `#8` CSRF/Host/Origin/JSON/header defenses preserved).
+- **Gap #5 (Hardening & Docs):** Added cumulative `MAX_ARCHETYPE_DECODED_BYTES` guards (`utf8` mode 0, `BYTES`, `VEC_F32`), `wal_epoch >= manifest.wal_epoch` open check, `MemVfs::fail_next_sync_dir()` post-rename rotation test, non-poisoning `next_hlc_after`, `read_only` guard in `persist_frame_policy`, stale `FramePolicy` retraction in `drop_frame`, `.github/workflows/ci.yml`, and [docs/11-competitive-comparison-and-benchmarks.md](docs/11-competitive-comparison-and-benchmarks.md).
+
+---
+
 ## `v1.0.1` — Security/Correctness Hardening & Axiom Studio Web UI (2026-12-20)
 
 - **Swarm Audit & 22 Verified Fixes (`75b7874`, closes `#1`–`#6`):**

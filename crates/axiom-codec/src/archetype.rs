@@ -234,10 +234,17 @@ fn decode_utf8_column(
         0 => {
             reader.checked_capacity(count, 1)?;
             let mut out = Vec::with_capacity(count);
+            let mut decoded_bytes = 0usize;
             for _ in 0..count {
                 let len = usize::try_from(reader.read_uvarint()?)
                     .map_err(|_| CodecError::LengthOverflow)?;
                 let bytes = reader.read_slice(len)?;
+                decoded_bytes = decoded_bytes
+                    .checked_add(len)
+                    .ok_or(CodecError::LengthOverflow)?;
+                if decoded_bytes > MAX_ARCHETYPE_DECODED_BYTES {
+                    return Err(CodecError::LengthOverflow);
+                }
                 let s = std::str::from_utf8(bytes)
                     .map_err(|_| CodecError::InvalidUtf8)?
                     .to_owned();
@@ -769,18 +776,33 @@ pub fn decode_archetype_block(
                 .collect(),
             TAG_BYTES => {
                 let mut col = Vec::with_capacity(count);
+                let mut decoded_bytes = 0usize;
                 for _ in 0..count {
                     let len = usize::try_from(body.read_uvarint()?)
                         .map_err(|_| CodecError::LengthOverflow)?;
+                    decoded_bytes = decoded_bytes
+                        .checked_add(len)
+                        .ok_or(CodecError::LengthOverflow)?;
+                    if decoded_bytes > MAX_ARCHETYPE_DECODED_BYTES {
+                        return Err(CodecError::LengthOverflow);
+                    }
                     col.push(Atom::bytes(body.read_slice(len)?.to_vec()));
                 }
                 col
             }
             TAG_VEC_F32 => {
                 let mut col = Vec::with_capacity(count);
+                let mut decoded_bytes = 0usize;
                 for _ in 0..count {
                     let len = usize::try_from(body.read_uvarint()?)
                         .map_err(|_| CodecError::LengthOverflow)?;
+                    let byte_len = len.checked_mul(4).ok_or(CodecError::LengthOverflow)?;
+                    decoded_bytes = decoded_bytes
+                        .checked_add(byte_len)
+                        .ok_or(CodecError::LengthOverflow)?;
+                    if decoded_bytes > MAX_ARCHETYPE_DECODED_BYTES {
+                        return Err(CodecError::LengthOverflow);
+                    }
                     body.checked_capacity(len, 4)?;
                     let mut vec = Vec::with_capacity(len);
                     for _ in 0..len {

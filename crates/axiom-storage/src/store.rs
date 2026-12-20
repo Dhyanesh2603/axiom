@@ -188,6 +188,12 @@ impl<V: Vfs> StorageManager<V> {
         segments: Vec<LoadedSegment>,
         wal_recovery: WalRecovery,
     ) -> Result<RecoveredStorage, StorageError> {
+        if wal_recovery.header.wal_epoch < manifest.wal_epoch {
+            return Err(StorageError::CorruptWal(format!(
+                "WAL epoch {} regressed behind manifest epoch {}",
+                wal_recovery.header.wal_epoch, manifest.wal_epoch
+            )));
+        }
         let mut replayed_batches = Vec::new();
         let mut replayed_frames = Vec::new();
         let mut replayed_merges = Vec::new();

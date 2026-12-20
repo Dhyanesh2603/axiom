@@ -5,7 +5,7 @@ use std::path::Path;
 
 use axiom_core::Identity;
 use axiom_engine::{AxiomEngine, EngineConfig};
-use axiom_query::{QueryEngine, QueryResult};
+use axiom_query::{QueryEngine, QueryResult, describe_frame_diff};
 use axiom_storage::{OsVfs, load_latest_manifest};
 
 pub fn run_repl(dir: &str, db_id_label: Option<&str>) -> Result<(), String> {
@@ -119,6 +119,14 @@ pub fn run_repl(dir: &str, db_id_label: Option<&str>) -> Result<(), String> {
                         d.removed_from_right_view.len()
                     )
                     .map_err(|e| e.to_string())?;
+                    for r in describe_frame_diff(&engine, &d) {
+                        writeln!(
+                            stdout,
+                            "  {} | {} | {} | {:?} | {}",
+                            r.status, r.aid, r.kind, r.op, r.summary
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
                 }
                 Ok(QueryResult::Assertions(a)) => {
                     writeln!(stdout, "{} assertion(s)", a.len()).map_err(|e| e.to_string())?;

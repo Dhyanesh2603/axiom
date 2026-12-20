@@ -8,8 +8,8 @@ Axiom is a flagship systems-engineering project designed from first principles t
 | :--- | :--- |
 | **Core Paradigm** | Causal Hyper-Fabric (`Identity` + `N-ary Assertion` + `Composable Frame`) |
 | **Language** | Rust 1.100.1 (edition `2024`, zero external runtime dependencies) |
-| **Status** | **`v1.0.1` Shipped** — All 12 crates complete, 22 swarm-audit fixes + 10 regression suites + `axiom studio` browser-verified web UI |
-| **Codebase Size** | **25,960 `.rs` lines** across 12 crates (+16,954 lines over `v0.1.0`) |
+| **Status** | **`v1.1.0` Ready (PR #9 stacked on #8)** — 12 crates, HNSW ANN + `SIMILAR`, `IncrementalAggView`, `REACH`, structured `DIFF`, Studio v2, CI |
+| **Codebase Size** | **31,217 `.rs` lines** across 12 crates (+22,211 lines over `v0.1.0`) |
 | **Safety** | `#![forbid(unsafe_code)]` in `axiom-concurrency`, `axiom-query`, `axiom-net`, and `axiom-cluster` |
 | **License** | [MIT](LICENSE) · [Changelog](CHANGELOG.md) |
 
@@ -38,7 +38,7 @@ Tables, documents, graphs, hierarchies, event logs, RGA ordered sequences, conte
 # ShardedClusterClient, Jepsen partition, 50-seed RGA/blob crash & 1,000-seed crash sim tests
 cargo test --workspace
 
-# Run the complete 23-benchmark suite (v1.0.0)
+# Run the complete 26-benchmark suite (v1.1.0)
 cargo run --release -p axiom-cli -- bench --count 2000 --mode mem
 cargo run --release -p axiom-cli -- bench --count 500 --mode os
 
@@ -60,6 +60,17 @@ cargo run --release -p axiom-cli -- sim --seeds 100 --steps 50
 ```
 
 > **Windows Tip:** If you use `llvm-mingw` instead of Visual Studio Build Tools, switch Rust to `rustup default stable-x86_64-pc-windows-gnullvm`.
+
+---
+
+## `v1.1.0` Highlights & Competitive Comparison
+
+See [docs/11-competitive-comparison-and-benchmarks.md](docs/11-competitive-comparison-and-benchmarks.md) for the full honest comparison matrix against **XTDB v2**, **CozoDB**, **Dolt**, **TerminusDB**, **TypeDB 3**, **Datomic**, and **Feldera (DBSP)**, plus all **26 measured `--release` benchmarks**:
+
+- **`diff_agg_refresh` (Z-set `GROUP BY` + `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`):** **30,430 ref/s (`32.9 µs/delta`, `MemVfs`)** / **36,703 ref/s (`27.2 µs/delta`, `OsVfs`)** — **24–34× faster** than full `aql_group_by_avg`.
+- **`hnsw_vector_ann_10` (1,000 × 32-d pure-Rust HNSW):** **10,527 q/s (`95.0 µs/q`, `MemVfs`)**, `build=447.5 ms`, **`recall@10 = 1.000`**.
+- **`aql_reach_bfs` (200-node cyclic graph, `MAX 50`):** **14,680 q/s (`68.1 µs/q`, `MemVfs`)** / **15,983 q/s (`62.6 µs/q`, `OsVfs`)**.
+- **`axiom sim --seeds 100 --steps 50`:** 5,000 ops in **0.62s** (`sync_faults=223`, `crashes_recovered=223`, `torn_tails_recovered=17`, `oracle_checks=481`, **0 Axiom violations**).
 
 ---
 

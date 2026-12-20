@@ -375,6 +375,11 @@ impl<V: Vfs> AxiomEngine<V> {
         self.frames.get(&fid)
     }
 
+    /// Iterates over all live frames (including `Main` and read-only pinned snapshots).
+    pub fn frames_iter(&self) -> impl Iterator<Item = (&FrameId, &Frame)> {
+        self.frames.iter()
+    }
+
     pub fn get_assertion(&self, aid: AssertionId) -> Option<&Assertion> {
         self.assertions.get(&aid)
     }
@@ -456,6 +461,57 @@ impl<V: Vfs> AxiomEngine<V> {
         self.storage.commit_frame_drop(fid)?;
         self.frames.remove(&fid);
         self.frame_caches.remove(&fid);
+        // Retract any active FramePolicy meta-assertion for `fid` so a later recreate/reopen
+        // with the same FrameId does not inherit a stale policy.
+        let stale_policies: Vec<Assertion> = self
+            .frame_caches
+            .get(&self.main_frame)
+            .map(|main_cache| {
+                main_cache
+                    .closure
+                    .difference_iter(&main_cache.superseded)
+                    .filter_map(|seq| {
+                        let aid = self.index.causal.aid_of(seq)?;
+                        let a = self.assertions.get(&aid)?;
+                        if !is_meta_kind(a.kind) {
+                            return None;
+                        }
+                        match MetaRecord::decode(a) {
+                            Some(MetaRecord::FramePolicy { frame, .. }) if frame == fid => {
+                                Some(a.clone())
+                            }
+                            _ => None,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !stale_policies.is_empty() {
+            let mut retracts = Vec::with_capacity(stale_policies.len());
+            for prior in stale_policies {
+                let ts = self.next_hlc_after(&[prior.aid])?;
+                let ret_aid = AssertionId::from_label(&format!(
+                    "axiom:meta-drop:{}:{}:{}:{}",
+                    ts.physical_ms,
+                    ts.logical,
+                    ts.node_id,
+                    self.assertions.len() + retracts.len()
+                ));
+                let mut builder = Assertion::builder(
+                    ret_aid,
+                    prior.kind,
+                    AssertionOp::Retract,
+                    ts,
+                    prior.provenance,
+                )
+                .supersede(prior.aid);
+                for (role, atom) in &prior.bindings {
+                    builder = builder.bind(*role, atom.clone());
+                }
+                retracts.push(builder.build()?);
+            }
+            self.append_batch(self.main_frame, &retracts)?;
+        }
         Ok(())
     }
 
@@ -1051,8 +1107,12 @@ impl<V: Vfs> AxiomEngine<V> {
         fid: FrameId,
         policy: PolicyId,
     ) -> Result<AssertionId, EngineError> {
-        if !self.frames.contains_key(&fid) {
-            return Err(EngineError::Core(AxiomError::FrameNotFound(fid)));
+        let frame = self
+            .frames
+            .get(&fid)
+            .ok_or(AxiomError::FrameNotFound(fid))?;
+        if frame.read_only {
+            return Err(EngineError::Core(AxiomError::ReadOnlyPinnedFrame(fid)));
         }
         let aid = self.append_meta_record(MetaRecord::FramePolicy { frame: fid, policy })?;
         self.set_frame_policy(fid, policy)?;
@@ -1083,7 +1143,7 @@ impl<V: Vfs> AxiomEngine<V> {
                 }
             }
         }
-        let ts = self.next_hlc_after(&prior_active);
+        let ts = self.next_hlc_after(&prior_active)?;
         let aid = AssertionId::from_label(&format!(
             "axiom:meta:{}:{}:{}:{}",
             ts.physical_ms,
@@ -2406,7 +2466,7 @@ impl<V: Vfs> AxiomEngine<V> {
                         let w_kind = winner.kind;
                         let w_bindings = winner.bindings.clone();
                         let w_valid = winner.t_valid;
-                        let res_hlc = self.next_hlc_after(&all_ids);
+                        let res_hlc = self.next_hlc_after(&all_ids)?;
                         let res_aid =
                             AssertionId::for_merge_resolution(target_id, w_kind, &all_ids);
                         let res = Assertion {
@@ -2749,6 +2809,33 @@ impl<V: Vfs> AxiomEngine<V> {
             .index
             .vector
             .search_filtered(kind, role, query, k, metric, |aid| {
+                self.is_active_in_cache(aid, cache, valid_at)
+            });
+        Ok(matches
+            .into_iter()
+            .map(|(aid, entity, score)| NearestMatch { aid, entity, score })
+            .collect())
+    }
+
+    /// Searches across all `(kind, role)` vector buckets whose dimension matches `query.len()`,
+    /// filtered by frame visibility (active, non-superseded, matching `valid_at`).
+    pub fn project_nearest_any(
+        &self,
+        frame_id: FrameId,
+        query: &[f32],
+        k: usize,
+        metric: DistanceMetric,
+    ) -> Result<Vec<NearestMatch>, EngineError> {
+        let valid_at = self
+            .frames
+            .get(&frame_id)
+            .ok_or(AxiomError::FrameNotFound(frame_id))?
+            .valid_at;
+        let cache = &self.frame_caches[&frame_id];
+        let matches = self
+            .index
+            .vector
+            .search_all_filtered(query, k, metric, |aid| {
                 self.is_active_in_cache(aid, cache, valid_at)
             });
         Ok(matches
@@ -3170,15 +3257,20 @@ impl<V: Vfs> AxiomEngine<V> {
         state.insert(node, 2);
     }
 
-    fn next_hlc_after(&mut self, parents: &[AssertionId]) -> HlcTimestamp {
-        let mut ts = self.clock.tick(self.clock.current().physical_ms);
+    fn next_hlc_after(&mut self, parents: &[AssertionId]) -> Result<HlcTimestamp, EngineError> {
+        let mut candidate = self.clock.clone();
+        let mut ts = candidate.tick(candidate.current().physical_ms);
         for parent in parents {
             let parent_ts = self.assertions[parent].t_assert;
             if ts <= parent_ts {
-                ts = self.clock.observe(parent_ts, ts.physical_ms);
+                ts = candidate.observe(parent_ts, ts.physical_ms);
+            }
+            if ts <= parent_ts {
+                return Err(EngineError::Core(AxiomError::ClockOverflow));
             }
         }
-        ts
+        self.clock = candidate;
+        Ok(ts)
     }
 
     fn compute_lattice_resolution(
@@ -3291,7 +3383,7 @@ impl<V: Vfs> AxiomEngine<V> {
             .max()
             .expect("non-empty");
         let t_valid = ValidInterval::new(min_start, max_end)?;
-        let res_hlc = self.next_hlc_after(all_ids);
+        let res_hlc = self.next_hlc_after(all_ids)?;
         let res_aid = AssertionId::for_merge_resolution(target_id, kind, all_ids);
 
         Ok(Some(Assertion {

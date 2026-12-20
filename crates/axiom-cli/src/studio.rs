@@ -4,18 +4,21 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axiom_concurrency::ConcurrentAxiom;
 use axiom_core::{
-    Assertion, AssertionId, AssertionOp, Atom, Identity, KindId, Literal, RoleId, SlotKeySpec,
+    Assertion, AssertionId, AssertionOp, Atom, CanonicalF32, FrameId, Identity, KindId, Literal,
+    RoleId, SlotKeySpec,
 };
 use axiom_engine::EngineConfig;
-use axiom_query::{QueryEngine, QueryResult};
+use axiom_query::{QueryEngine, QueryResult, describe_frame_diff, resolve_frame_id};
 use axiom_storage::{OsVfs, load_latest_manifest};
+
+type FrameLabelMap = Arc<Mutex<BTreeMap<FrameId, String>>>;
 
 const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
 const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
@@ -48,9 +51,17 @@ pub fn run_studio(
     let db = ConcurrentAxiom::open(vfs, EngineConfig::new(db_id))
         .map_err(|e| format!("open concurrent engine: {e}"))?;
 
+    let labels: FrameLabelMap = Arc::new(Mutex::new(BTreeMap::new()));
+    let main_fid = db.read(|eng| eng.main_frame());
+    labels
+        .lock()
+        .expect("labels lock")
+        .insert(main_fid, "main".to_owned());
+
     if demo {
         seed_demo_if_empty(&db)?;
     }
+    register_known_label(&db, &labels, "feature");
 
     let listener = TcpListener::bind(addr).map_err(|e| format!("bind '{addr}': {e}"))?;
     let bound = listener
@@ -58,7 +69,9 @@ pub fn run_studio(
         .map_err(|e| format!("local_addr: {e}"))?;
     println!("Axiom Studio listening on http://{bound} (dir={dir}, db_id={db_id})");
     if demo {
-        println!("Demo dataset enabled (sales + cyclic graph seeded if store was empty).");
+        println!(
+            "Demo dataset enabled (sales + cyclic graph + embeddings + 'feature' branch seeded if store was empty)."
+        );
     }
     println!("Press Ctrl+C to stop.");
 
@@ -79,14 +92,25 @@ pub fn run_studio(
         active_conns.fetch_add(1, Ordering::AcqRel);
         let guard = ConnSlotGuard(Arc::clone(&active_conns));
         let db_c = db.clone();
+        let labels_c = Arc::clone(&labels);
         let dir_c = dir.to_owned();
         let db_id_str = format!("{db_id}");
         thread::spawn(move || {
             let _slot = guard;
-            let _ = handle_http(stream, &db_c, &dir_c, &db_id_str, bound);
+            let _ = handle_http(stream, &db_c, &labels_c, &dir_c, &db_id_str, bound);
         });
     }
     Ok(())
+}
+
+fn register_known_label(db: &ConcurrentAxiom<OsVfs>, labels: &FrameLabelMap, name: &str) {
+    let fid = resolve_frame_id(name);
+    if db.read(|eng| eng.get_frame(fid).is_some()) {
+        labels
+            .lock()
+            .expect("labels lock")
+            .insert(fid, name.to_owned());
+    }
 }
 
 fn seed_demo_if_empty(db: &ConcurrentAxiom<OsVfs>) -> Result<(), String> {
@@ -160,6 +184,66 @@ fn seed_demo_if_empty(db: &ConcurrentAxiom<OsVfs>) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
             eng.append(main, a).map_err(|e| e.to_string())?;
         }
+
+        // Seed 4-d embeddings for interactive HNSW SIMILAR exploration.
+        let k_doc = KindId::from_label("doc:emb");
+        let r_vec = RoleId::from_label("vec");
+        eng.register_slot_key(k_doc, SlotKeySpec::roles([r_sub]));
+        let docs: &[(&str, &str, [f32; 4])] = &[
+            ("demo-d1", "Doc#hypergraph", [0.95, 0.15, 0.05, 0.02]),
+            ("demo-d2", "Doc#bitemporal", [0.82, 0.45, 0.10, 0.05]),
+            ("demo-d3", "Doc#hnsw-vector", [0.12, 0.96, 0.18, 0.08]),
+            ("demo-d4", "Doc#crdt-rga", [0.08, 0.14, 0.94, 0.25]),
+        ];
+        for (i, &(label, doc_id, vec)) in docs.iter().enumerate() {
+            let ts = eng.clock().tick(250 + i as u64);
+            let vec_atom = Atom::Lit(Literal::VecF32(
+                vec.into_iter().map(CanonicalF32::new).collect(),
+            ));
+            let a = Assertion::builder(
+                AssertionId::from_label(label),
+                k_doc,
+                AssertionOp::Assert,
+                ts,
+                actor,
+            )
+            .bind(r_sub, Atom::reference(Identity::from_label(doc_id)))
+            .bind(r_vec, vec_atom)
+            .build()
+            .map_err(|e| e.to_string())?;
+            eng.append(main, a).map_err(|e| e.to_string())?;
+        }
+
+        // Fork a diverged `feature` branch so DIFF("main", "feature") & MERGE work out of the box.
+        let feat = resolve_frame_id("feature");
+        eng.fork(main, feat).map_err(|e| e.to_string())?;
+        let ts_fs = eng.clock().tick(300);
+        let feat_sale = Assertion::builder(
+            AssertionId::from_label("demo-f-s1"),
+            k_sale,
+            AssertionOp::Assert,
+            ts_fs,
+            actor,
+        )
+        .bind(r_sub, Atom::reference(Identity::from_label("demo-f-s1")))
+        .bind(r_dept, Atom::utf8("books"))
+        .bind(r_amt, Atom::int64(99))
+        .build()
+        .map_err(|e| e.to_string())?;
+        eng.append(feat, feat_sale).map_err(|e| e.to_string())?;
+        let ts_fe = eng.clock().tick(301);
+        let feat_edge = Assertion::builder(
+            AssertionId::from_label("demo-f-e1"),
+            k_edge,
+            AssertionOp::Assert,
+            ts_fe,
+            actor,
+        )
+        .bind(r_parent, Atom::utf8("node-d"))
+        .bind(r_child, Atom::utf8("node-e"))
+        .build()
+        .map_err(|e| e.to_string())?;
+        eng.append(feat, feat_edge).map_err(|e| e.to_string())?;
         Ok(())
     })
 }
@@ -203,6 +287,7 @@ fn is_allowed_origin(origin: &str, bound: SocketAddr) -> bool {
 fn handle_http(
     stream: TcpStream,
     db: &ConcurrentAxiom<OsVfs>,
+    labels: &FrameLabelMap,
     dir: &str,
     db_id_str: &str,
     bound: SocketAddr,
@@ -374,6 +459,10 @@ fn handle_http(
             let json = build_profile_json(db, dir, db_id_str);
             write_json(&mut writer, "200 OK", &json)
         }
+        ("GET", "/api/frames") => {
+            let json = build_frames_json(db, labels);
+            write_json(&mut writer, "200 OK", &json)
+        }
         ("POST", "/api/query") => {
             let obj = match parse_json_object(body_str) {
                 Ok(o) => o,
@@ -399,7 +488,23 @@ fn handle_http(
             write_json(&mut writer, status, &json)
         }
         ("POST", "/api/append") => {
-            let (status, json) = run_append_json(db, body_str);
+            let (status, json) = run_append_json(db, labels, body_str);
+            write_json(&mut writer, status, &json)
+        }
+        ("POST", "/api/retract") => {
+            let (status, json) = run_retract_json(db, labels, body_str);
+            write_json(&mut writer, status, &json)
+        }
+        ("POST", "/api/fork") => {
+            let (status, json) = run_fork_json(db, labels, body_str);
+            write_json(&mut writer, status, &json)
+        }
+        ("POST", "/api/pin") => {
+            let (status, json) = run_pin_json(db, labels, body_str);
+            write_json(&mut writer, status, &json)
+        }
+        ("POST", "/api/merge") => {
+            let (status, json) = run_merge_json(db, labels, body_str);
             write_json(&mut writer, status, &json)
         }
         ("POST", "/api/compact") => {
@@ -447,6 +552,71 @@ fn build_profile_json(db: &ConcurrentAxiom<OsVfs>, dir: &str, db_id_str: &str) -
     })
 }
 
+fn resolve_studio_frame(label: &str, labels: &FrameLabelMap) -> FrameId {
+    let trimmed = label.trim();
+    if trimmed.eq_ignore_ascii_case("main") {
+        return FrameId::from_label("frame:main");
+    }
+    if let Some((&fid, _)) = labels
+        .lock()
+        .expect("labels lock")
+        .iter()
+        .find(|(_, v)| v.as_str() == trimmed)
+    {
+        return fid;
+    }
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        && let Ok(val) = u128::from_str_radix(hex, 16)
+    {
+        return FrameId::from_identity(Identity::from_u128(val));
+    }
+    if trimmed.len() == 32
+        && let Ok(val) = u128::from_str_radix(trimmed, 16)
+    {
+        return FrameId::from_identity(Identity::from_u128(val));
+    }
+    resolve_frame_id(trimmed)
+}
+
+fn build_frames_json(db: &ConcurrentAxiom<OsVfs>, labels: &FrameLabelMap) -> String {
+    let known = labels.lock().expect("labels lock").clone();
+    let mut entries = db.read(|eng| {
+        eng.frames_iter()
+            .map(|(&fid, frame)| {
+                let label = known
+                    .get(&fid)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{fid}"));
+                let active_count = eng
+                    .frame_bitmaps(fid)
+                    .map(|(c, s)| c.difference_iter(s).count())
+                    .unwrap_or(0);
+                let valid_at = match frame.valid_at {
+                    Some(t) => t.to_string(),
+                    None => "null".to_owned(),
+                };
+                format!(
+                    "{{\"id\":\"{}\",\"label\":\"{}\",\"read_only\":{},\"valid_at\":{},\"active_count\":{},\"is_main\":{}}}",
+                    json_escape(&format!("{fid}")),
+                    json_escape(&label),
+                    frame.read_only,
+                    valid_at,
+                    active_count,
+                    fid == eng.main_frame()
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    entries.sort_by(|a, b| {
+        let a_main = a.contains("\"is_main\":true");
+        let b_main = b.contains("\"is_main\":true");
+        b_main.cmp(&a_main).then_with(|| a.cmp(b))
+    });
+    format!("{{\"ok\":true,\"frames\":[{}]}}", entries.join(","))
+}
+
 fn run_query_json(db: &ConcurrentAxiom<OsVfs>, aql: &str) -> (&'static str, String) {
     if aql.trim().is_empty() {
         return (
@@ -454,103 +624,112 @@ fn run_query_json(db: &ConcurrentAxiom<OsVfs>, aql: &str) -> (&'static str, Stri
             r#"{"ok":false,"error":"AQL query cannot be empty"}"#.to_owned(),
         );
     }
-    match db.read(|eng| QueryEngine::execute(eng, aql)) {
-        Ok(QueryResult::Rows { columns, rows }) => {
-            let cols_json = columns
-                .iter()
-                .map(|c| format!("\"{}\"", json_escape(c)))
-                .collect::<Vec<_>>()
-                .join(",");
-            let rows_json = rows
-                .iter()
-                .map(|row| {
-                    let cells = row
-                        .iter()
-                        .map(|a| format!("\"{}\"", json_escape(&format_atom(a))))
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    format!("[{cells}]")
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            (
-                "200 OK",
+    match db.read(|eng| {
+        let res = QueryEngine::execute(eng, aql)?;
+        let out = match res {
+            QueryResult::Rows { columns, rows } => {
+                let cols_json = columns
+                    .iter()
+                    .map(|c| format!("\"{}\"", json_escape(c)))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let rows_json = rows
+                    .iter()
+                    .map(|row| {
+                        let cells = row
+                            .iter()
+                            .map(|a| format!("\"{}\"", json_escape(&format_atom(a))))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        format!("[{cells}]")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
                 format!(
                     "{{\"ok\":true,\"kind\":\"rows\",\"columns\":[{cols_json}],\"rows\":[{rows_json}],\"count\":{}}}",
                     rows.len()
-                ),
-            )
-        }
-        Ok(QueryResult::Explain(plan)) => (
-            "200 OK",
-            format!(
+                )
+            }
+            QueryResult::Explain(plan) => format!(
                 "{{\"ok\":true,\"kind\":\"explain\",\"text\":\"{}\"}}",
                 json_escape(&plan)
             ),
-        ),
-        Ok(QueryResult::Diff(diff)) => {
-            let text = format!(
-                "DIFF({} -> {}): added={} retracted={} superseded={} removed={}",
-                diff.left,
-                diff.right,
-                diff.added.len(),
-                diff.retracted.len(),
-                diff.superseded.len(),
-                diff.removed_from_right_view.len()
-            );
-            (
-                "200 OK",
+            QueryResult::Diff(diff) => {
+                let text = format!(
+                    "DIFF({} -> {}): added={} retracted={} superseded={} removed={}",
+                    diff.left,
+                    diff.right,
+                    diff.added.len(),
+                    diff.retracted.len(),
+                    diff.superseded.len(),
+                    diff.removed_from_right_view.len()
+                );
+                let delta_rows = describe_frame_diff(eng, &diff);
+                let rows_json = delta_rows
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "[\"{}\",\"{}\",\"{}\",\"{:?}\",\"[{}..{})\",\"{}\"]",
+                            json_escape(r.status),
+                            json_escape(&format!("{}", r.aid)),
+                            json_escape(&format!("{}", r.kind)),
+                            r.op,
+                            r.t_valid_start,
+                            r.t_valid_end,
+                            json_escape(&r.summary)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
                 format!(
-                    "{{\"ok\":true,\"kind\":\"diff\",\"text\":\"{}\"}}",
-                    json_escape(&text)
-                ),
-            )
-        }
-        Ok(QueryResult::Assertions(items)) => {
-            let rows_json = items
-                .iter()
-                .map(|a| {
-                    format!(
-                        "[\"{}\",\"{}\",\"{:?}\",\"{}\"]",
-                        json_escape(&format!("{}", a.aid)),
-                        json_escape(&format!("{}", a.kind)),
-                        a.op,
-                        json_escape(&format!("{}", a.t_assert))
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            (
-                "200 OK",
+                    "{{\"ok\":true,\"kind\":\"diff\",\"text\":\"{}\",\"columns\":[\"status\",\"aid\",\"kind\",\"op\",\"t_valid\",\"summary\"],\"rows\":[{rows_json}],\"count\":{}}}",
+                    json_escape(&text),
+                    delta_rows.len()
+                )
+            }
+            QueryResult::Assertions(items) => {
+                let rows_json = items
+                    .iter()
+                    .map(|a| {
+                        format!(
+                            "[\"{}\",\"{}\",\"{:?}\",\"{}\"]",
+                            json_escape(&format!("{}", a.aid)),
+                            json_escape(&format!("{}", a.kind)),
+                            a.op,
+                            json_escape(&format!("{}", a.t_assert))
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
                 format!(
                     "{{\"ok\":true,\"kind\":\"rows\",\"columns\":[\"aid\",\"kind\",\"op\",\"t_assert\"],\"rows\":[{rows_json}],\"count\":{}}}",
                     items.len()
-                ),
-            )
-        }
-        Ok(QueryResult::Timeline(entries)) => {
-            let rows_json = entries
-                .iter()
-                .map(|e| {
-                    format!(
-                        "[\"{}\",\"{}\",\"{}\",\"{}\",\"{:?}\"]",
-                        json_escape(&format!("{}", e.assertion.aid)),
-                        e.active_in_frame,
-                        json_escape(&format!("{}", e.assertion.t_assert)),
-                        json_escape(&format!("{}", e.assertion.kind)),
-                        e.assertion.op
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            (
-                "200 OK",
+                )
+            }
+            QueryResult::Timeline(entries) => {
+                let rows_json = entries
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "[\"{}\",\"{}\",\"{}\",\"{}\",\"{:?}\"]",
+                            json_escape(&format!("{}", e.assertion.aid)),
+                            e.active_in_frame,
+                            json_escape(&format!("{}", e.assertion.t_assert)),
+                            json_escape(&format!("{}", e.assertion.kind)),
+                            e.assertion.op
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
                 format!(
                     "{{\"ok\":true,\"kind\":\"rows\",\"columns\":[\"aid\",\"active\",\"t_assert\",\"kind\",\"op\"],\"rows\":[{rows_json}],\"count\":{}}}",
                     entries.len()
-                ),
-            )
-        }
+                )
+            }
+        };
+        Ok::<_, axiom_query::QueryError>(out)
+    }) {
+        Ok(json) => ("200 OK", json),
         Err(e) => (
             "400 Bad Request",
             format!(
@@ -561,7 +740,11 @@ fn run_query_json(db: &ConcurrentAxiom<OsVfs>, aql: &str) -> (&'static str, Stri
     }
 }
 
-fn run_append_json(db: &ConcurrentAxiom<OsVfs>, body: &str) -> (&'static str, String) {
+fn run_append_json(
+    db: &ConcurrentAxiom<OsVfs>,
+    labels: &FrameLabelMap,
+    body: &str,
+) -> (&'static str, String) {
     let obj = match parse_json_object(body) {
         Ok(o) => o,
         Err(msg) => {
@@ -643,6 +826,18 @@ fn run_append_json(db: &ConcurrentAxiom<OsVfs>, body: &str) -> (&'static str, St
         }
     };
 
+    let frame_label = match obj.get("frame") {
+        Some(JsonVal::Str(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+        Some(JsonVal::Str(_)) | Some(JsonVal::Null) | None => "main".to_owned(),
+        _ => {
+            return (
+                "400 Bad Request",
+                r#"{"ok":false,"error":"field 'frame' must be a string"}"#.to_owned(),
+            );
+        }
+    };
+    let target_frame = resolve_studio_frame(&frame_label, labels);
+
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -651,7 +846,6 @@ fn run_append_json(db: &ConcurrentAxiom<OsVfs>, body: &str) -> (&'static str, St
     let aid_label = format!("studio:{kind_label}:{subject}:{nonce}:{seq}");
 
     let res = db.write(|eng| {
-        let main = eng.main_frame();
         let wall_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -679,7 +873,8 @@ fn run_append_json(db: &ConcurrentAxiom<OsVfs>, body: &str) -> (&'static str, St
         }
         let assertion = builder.build().map_err(|e| e.to_string())?;
         let aid = assertion.aid;
-        eng.append(main, assertion).map_err(|e| e.to_string())?;
+        eng.append(target_frame, assertion)
+            .map_err(|e| e.to_string())?;
         Ok::<_, String>(format!("{aid}"))
     });
 
@@ -687,6 +882,331 @@ fn run_append_json(db: &ConcurrentAxiom<OsVfs>, body: &str) -> (&'static str, St
         Ok(aid) => (
             "200 OK",
             format!("{{\"ok\":true,\"aid\":\"{}\"}}", json_escape(&aid)),
+        ),
+        Err(e) => (
+            "400 Bad Request",
+            format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)),
+        ),
+    }
+}
+
+fn parse_optional_string<'a>(
+    obj: &'a BTreeMap<String, JsonVal>,
+    field: &str,
+    default: &'a str,
+) -> Result<String, String> {
+    match obj.get(field) {
+        None | Some(JsonVal::Null) => Ok(default.to_owned()),
+        Some(JsonVal::Str(s)) if !s.trim().is_empty() => Ok(s.trim().to_owned()),
+        Some(JsonVal::Str(_)) => Ok(default.to_owned()),
+        _ => Err(format!("field '{field}' must be a string")),
+    }
+}
+
+fn parse_required_string(obj: &BTreeMap<String, JsonVal>, field: &str) -> Result<String, String> {
+    match obj.get(field) {
+        Some(JsonVal::Str(s)) if !s.trim().is_empty() => Ok(s.trim().to_owned()),
+        _ => Err(format!(
+            "JSON body must contain non-empty string field '{field}'"
+        )),
+    }
+}
+
+fn resolve_assertion_id_input(raw: &str) -> AssertionId {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))
+        && let Ok(val) = u128::from_str_radix(hex, 16)
+    {
+        return AssertionId::from_identity(Identity::from_u128(val));
+    }
+    if s.len() == 32
+        && let Ok(val) = u128::from_str_radix(s, 16)
+    {
+        return AssertionId::from_identity(Identity::from_u128(val));
+    }
+    AssertionId::from_label(s)
+}
+
+fn run_fork_json(
+    db: &ConcurrentAxiom<OsVfs>,
+    labels: &FrameLabelMap,
+    body: &str,
+) -> (&'static str, String) {
+    let obj = match parse_json_object(body) {
+        Ok(o) => o,
+        Err(msg) => {
+            return (
+                "400 Bad Request",
+                format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&msg)),
+            );
+        }
+    };
+    let base_name = match parse_optional_string(&obj, "base", "main") {
+        Ok(s) => s,
+        Err(msg) => {
+            return (
+                "400 Bad Request",
+                format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&msg)),
+            );
+        }
+    };
+    let name = match parse_required_string(&obj, "name") {
+        Ok(s) => s,
+        Err(msg) => {
+            return (
+                "400 Bad Request",
+                format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&msg)),
+            );
+        }
+    };
+    let base_fid = resolve_studio_frame(&base_name, labels);
+    let new_fid = resolve_frame_id(&name);
+    match db.write(|eng| eng.fork(base_fid, new_fid).map_err(|e| e.to_string())) {
+        Ok(fid) => {
+            labels
+                .lock()
+                .expect("labels lock")
+                .insert(fid, name.clone());
+            (
+                "200 OK",
+                format!(
+                    "{{\"ok\":true,\"frame\":\"{}\",\"label\":\"{}\"}}",
+                    json_escape(&format!("{fid}")),
+                    json_escape(&name)
+                ),
+            )
+        }
+        Err(e) => (
+            "400 Bad Request",
+            format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)),
+        ),
+    }
+}
+
+fn run_pin_json(
+    db: &ConcurrentAxiom<OsVfs>,
+    labels: &FrameLabelMap,
+    body: &str,
+) -> (&'static str, String) {
+    let obj = match parse_json_object(body) {
+        Ok(o) => o,
+        Err(msg) => {
+            return (
+                "400 Bad Request",
+                format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&msg)),
+            );
+        }
+    };
+    let base_name = match parse_optional_string(&obj, "base", "main") {
+        Ok(s) => s,
+        Err(msg) => {
+            return (
+                "400 Bad Request",
+                format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&msg)),
+            );
+        }
+    };
+    let name = match parse_required_string(&obj, "name") {
+        Ok(s) => s,
+        Err(msg) => {
+            return (
+                "400 Bad Request",
+                format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&msg)),
+            );
+        }
+    };
+    let valid_at = match obj.get("valid_at") {
+        None | Some(JsonVal::Null) => None,
+        Some(JsonVal::Str(s)) if s.trim().is_empty() => None,
+        Some(JsonVal::Num(raw)) => match raw.parse::<i64>() {
+            Ok(v) => Some(v),
+            Err(_) => {
+                return (
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"field 'valid_at' must be an int64"}"#.to_owned(),
+                );
+            }
+        },
+        Some(JsonVal::Str(s)) => match s.trim().parse::<i64>() {
+            Ok(v) => Some(v),
+            Err(_) => {
+                return (
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"field 'valid_at' must be an int64"}"#.to_owned(),
+                );
+            }
+        },
+        _ => {
+            return (
+                "400 Bad Request",
+                r#"{"ok":false,"error":"field 'valid_at' must be an int64"}"#.to_owned(),
+            );
+        }
+    };
+    let base_fid = resolve_studio_frame(&base_name, labels);
+    let pinned_fid = resolve_frame_id(&name);
+    match db.write(|eng| {
+        eng.pin(base_fid, pinned_fid, None, valid_at)
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(fid) => {
+            labels
+                .lock()
+                .expect("labels lock")
+                .insert(fid, name.clone());
+            (
+                "200 OK",
+                format!(
+                    "{{\"ok\":true,\"frame\":\"{}\",\"label\":\"{}\",\"read_only\":true}}",
+                    json_escape(&format!("{fid}")),
+                    json_escape(&name)
+                ),
+            )
+        }
+        Err(e) => (
+            "400 Bad Request",
+            format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)),
+        ),
+    }
+}
+
+fn run_merge_json(
+    db: &ConcurrentAxiom<OsVfs>,
+    labels: &FrameLabelMap,
+    body: &str,
+) -> (&'static str, String) {
+    let obj = match parse_json_object(body) {
+        Ok(o) => o,
+        Err(msg) => {
+            return (
+                "400 Bad Request",
+                format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&msg)),
+            );
+        }
+    };
+    let target_name = match parse_optional_string(&obj, "target", "main") {
+        Ok(s) => s,
+        Err(msg) => {
+            return (
+                "400 Bad Request",
+                format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&msg)),
+            );
+        }
+    };
+    let source_name = match parse_required_string(&obj, "source") {
+        Ok(s) => s,
+        Err(msg) => {
+            return (
+                "400 Bad Request",
+                format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&msg)),
+            );
+        }
+    };
+    let target_fid = resolve_studio_frame(&target_name, labels);
+    let source_fid = resolve_studio_frame(&source_name, labels);
+    match db.write(|eng| {
+        eng.merge(
+            target_fid,
+            source_fid,
+            Identity::from_label("actor:studio-ui"),
+        )
+        .map_err(|e| e.to_string())
+    }) {
+        Ok(report) => (
+            "200 OK",
+            format!(
+                "{{\"ok\":true,\"imported\":{},\"resolutions\":{},\"coexisting_conflicts\":{}}}",
+                report.imported_assertions.len(),
+                report.resolution_assertions.len(),
+                report.coexisting_conflicts.len()
+            ),
+        ),
+        Err(e) => (
+            "400 Bad Request",
+            format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)),
+        ),
+    }
+}
+
+fn run_retract_json(
+    db: &ConcurrentAxiom<OsVfs>,
+    labels: &FrameLabelMap,
+    body: &str,
+) -> (&'static str, String) {
+    let obj = match parse_json_object(body) {
+        Ok(o) => o,
+        Err(msg) => {
+            return (
+                "400 Bad Request",
+                format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&msg)),
+            );
+        }
+    };
+    let frame_name = match parse_optional_string(&obj, "frame", "main") {
+        Ok(s) => s,
+        Err(msg) => {
+            return (
+                "400 Bad Request",
+                format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&msg)),
+            );
+        }
+    };
+    let aid_raw = match parse_required_string(&obj, "aid") {
+        Ok(s) => s,
+        Err(msg) => {
+            return (
+                "400 Bad Request",
+                format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&msg)),
+            );
+        }
+    };
+    let frame_fid = resolve_studio_frame(&frame_name, labels);
+    let target_aid = resolve_assertion_id_input(&aid_raw);
+    let seq = APPEND_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let res = db.write(|eng| {
+        let prior = eng
+            .get_assertion(target_aid)
+            .ok_or_else(|| format!("assertion not found: {aid_raw}"))?
+            .clone();
+        if !eng
+            .is_active(frame_fid, target_aid)
+            .map_err(|e| e.to_string())?
+        {
+            return Err(format!("assertion is not active in frame '{frame_name}'"));
+        }
+        let wall_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let mut ts = eng.clock().tick(wall_ms);
+        if ts <= prior.t_assert {
+            ts = eng.clock().observe(prior.t_assert, wall_ms);
+        }
+        let ret_aid =
+            AssertionId::from_label(&format!("studio:retract:{target_aid}:{nonce}:{seq}"));
+        let mut builder = Assertion::builder(
+            ret_aid,
+            prior.kind,
+            AssertionOp::Retract,
+            ts,
+            Identity::from_label("actor:studio-ui"),
+        )
+        .supersede(prior.aid);
+        for (role, atom) in &prior.bindings {
+            builder = builder.bind(*role, atom.clone());
+        }
+        let retract = builder.build().map_err(|e| e.to_string())?;
+        eng.append(frame_fid, retract).map_err(|e| e.to_string())?;
+        Ok::<_, String>(format!("{ret_aid}"))
+    });
+    match res {
+        Ok(ret_aid) => (
+            "200 OK",
+            format!("{{\"ok\":true,\"aid\":\"{}\"}}", json_escape(&ret_aid)),
         ),
         Err(e) => (
             "400 Bad Request",
@@ -1166,6 +1686,15 @@ const STUDIO_HTML: &str = r##"<!doctype html>
     .field label { display: block; font-size: 0.78rem; color: var(--muted); margin-bottom: 4px; }
     .meta-line { font-family: var(--mono); font-size: 0.8rem; color: var(--muted); }
     .ops-divider { border-top: 1px solid var(--border); margin: 16px 0; }
+    .status-pill {
+      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.76rem;
+      font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em;
+    }
+    .status-added { background: rgba(52,211,153,0.16); color: #6ee7b7; border: 1px solid #10b981; }
+    .status-retracted, .status-removed { background: rgba(251,113,133,0.16); color: #fda4af; border: 1px solid #f43f5e; }
+    .status-superseded { background: rgba(129,140,248,0.18); color: #c7d2fe; border: 1px solid #818cf8; }
+    .inline-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin-top: 10px; }
+    .frame-list { margin-top: 8px; overflow-x: auto; }
   </style>
 </head>
 <body>
@@ -1221,6 +1750,9 @@ const STUDIO_HTML: &str = r##"<!doctype html>
           <button type="button" data-preset="sales">Sales GROUP BY / AVG</button>
           <button type="button" data-preset="explain">EXPLAIN Plan</button>
           <button type="button" data-preset="cycle">Graph 3-Cycle</button>
+          <button type="button" data-preset="reach">REACH BFS</button>
+          <button type="button" data-preset="similar">HNSW SIMILAR</button>
+          <button type="button" data-preset="diff">Branch DIFF</button>
           <button type="button" data-preset="invalid">Invalid AQL Test</button>
         </div>
         <textarea id="aql-input" aria-label="AQL Query">FIND ?d, COUNT(?s), SUM(?a), AVG(?a)
@@ -1234,11 +1766,30 @@ ORDER BY ?d ASC</textarea>
         </div>
         <div id="query-banner" class="banner" role="alert"></div>
         <div id="results-wrap" class="results-wrap"></div>
+
+        <div class="ops-divider"></div>
+        <h2>Frames &amp; Branching</h2>
+        <div class="frame-list" id="frames-wrap"></div>
+        <div class="inline-form">
+          <input id="br-base" value="main" placeholder="Base frame" aria-label="Base frame" />
+          <input id="br-name" placeholder="New branch / pin name" aria-label="New branch name" />
+          <input id="br-valid-at" type="number" placeholder="valid_at (pin opt)" aria-label="Pin valid_at" />
+        </div>
+        <div class="row-actions">
+          <button id="fork-btn" type="button">Fork Branch</button>
+          <button id="pin-btn" type="button">Pin Snapshot</button>
+          <button id="merge-btn" type="button">Merge -&gt; Main</button>
+        </div>
+        <div id="frame-banner" class="banner" role="status"></div>
       </section>
 
       <section class="card">
-        <h2>Append Fact to Main</h2>
+        <h2>Append Fact</h2>
         <form id="append-form">
+          <div class="field">
+            <label for="f-frame">Target Frame</label>
+            <input id="f-frame" value="main" required />
+          </div>
           <div class="field">
             <label for="f-kind">Kind</label>
             <input id="f-kind" value="sale" required />
@@ -1262,6 +1813,23 @@ ORDER BY ?d ASC</textarea>
         </form>
 
         <div class="ops-divider"></div>
+        <h2>Retract Assertion</h2>
+        <form id="retract-form">
+          <div class="field">
+            <label for="r-frame">Frame</label>
+            <input id="r-frame" value="main" required />
+          </div>
+          <div class="field">
+            <label for="r-aid">Assertion ID (label or hex)</label>
+            <input id="r-aid" placeholder="demo-s1" required />
+          </div>
+          <div class="row-actions">
+            <button id="retract-btn" type="submit">Retract</button>
+          </div>
+          <div id="retract-banner" class="banner" role="status"></div>
+        </form>
+
+        <div class="ops-divider"></div>
         <h2>Storage Maintenance</h2>
         <p class="meta-line" style="margin:0 0 10px;">
           Atomically merge sealed <code>.axseg</code> v2 segments and reclaim orphaned blobs.
@@ -1277,6 +1845,9 @@ ORDER BY ?d ASC</textarea>
       sales: `FIND ?d, COUNT(?s), SUM(?a), AVG(?a)\nIN "main"\nWHERE (kind: "sale", subject: ?s, dept: ?d, amount: ?a)\nGROUP BY ?d\nORDER BY ?d ASC`,
       explain: `EXPLAIN FIND ?d, COUNT(?s), AVG(?a)\nIN "main"\nWHERE (kind: "sale", subject: ?s, dept: ?d, amount: ?a)\nGROUP BY ?d`,
       cycle: `FIND ?a, ?b, ?c\nIN "main"\nWHERE\n  (kind: "rel:edge", parent: ?a, child: ?b),\n  (kind: "rel:edge", parent: ?b, child: ?c),\n  (kind: "rel:edge", parent: ?c, child: ?a)`,
+      reach: `REACH("rel:edge", "parent", "child", "node-a" IN "main" MAX 4)`,
+      similar: `SIMILAR [0.9, 0.2, 0.0, 0.0] TOP 4 IN "main" KIND "doc:emb" ROLE "vec" METRIC COSINE`,
+      diff: `DIFF("main", "feature")`,
       invalid: `FIND ?d WHERE (kind: "sale", dept: ?d, amount: ?a) ORDER BY ?a`
     };
 
@@ -1303,9 +1874,94 @@ ORDER BY ?d ASC</textarea>
         document.getElementById("st-wal").textContent = "unsealed: " + p.unsealed_wal;
         document.getElementById("st-cache").textContent = Math.round(p.cache_budget_bytes / 1024 / 1024) + " MiB";
         document.getElementById("st-cache-sub").textContent = p.cache_hits + " hits / " + p.cache_misses + " misses";
+        await loadFrames();
       } catch (e) {
         document.getElementById("store-badge").textContent = "Offline";
       }
+    }
+
+    async function loadFrames() {
+      const wrap = document.getElementById("frames-wrap");
+      try {
+        const res = await fetch("/api/frames");
+        const data = await res.json();
+        if (!data.ok) return;
+        const table = document.createElement("table");
+        const thead = document.createElement("thead");
+        const hr = document.createElement("tr");
+        for (const col of ["Frame", "Mode", "Active", "valid_at", "Actions"]) {
+          const th = document.createElement("th");
+          th.textContent = col;
+          hr.appendChild(th);
+        }
+        thead.appendChild(hr);
+        table.appendChild(thead);
+        const tbody = document.createElement("tbody");
+        for (const f of data.frames) {
+          const tr = document.createElement("tr");
+          const tdName = document.createElement("td");
+          tdName.textContent = f.label;
+          const tdMode = document.createElement("td");
+          tdMode.textContent = f.read_only ? "pinned (RO)" : (f.is_main ? "main" : "branch");
+          const tdCnt = document.createElement("td");
+          tdCnt.textContent = String(f.active_count);
+          const tdValid = document.createElement("td");
+          tdValid.textContent = f.valid_at === null ? "live" : String(f.valid_at);
+          const tdAct = document.createElement("td");
+          if (!f.is_main) {
+            const diffBtn = document.createElement("button");
+            diffBtn.type = "button";
+            diffBtn.textContent = "Diff vs main";
+            diffBtn.addEventListener("click", () => {
+              document.getElementById("aql-input").value = `DIFF("main", "${f.label}")`;
+              runQuery();
+            });
+            tdAct.appendChild(diffBtn);
+          } else {
+            tdAct.textContent = "base";
+          }
+          tr.append(tdName, tdMode, tdCnt, tdValid, tdAct);
+          tbody.appendChild(tr);
+        }
+        table.appendChild(tbody);
+        wrap.innerHTML = "";
+        wrap.appendChild(table);
+      } catch (e) {
+        wrap.textContent = String(e);
+      }
+    }
+
+    function renderTable(wrap, columns, rows, isDiff) {
+      const table = document.createElement("table");
+      const thead = document.createElement("thead");
+      const hr = document.createElement("tr");
+      for (const col of columns) {
+        const th = document.createElement("th");
+        th.textContent = col;
+        hr.appendChild(th);
+      }
+      thead.appendChild(hr);
+      table.appendChild(thead);
+      const tbody = document.createElement("tbody");
+      for (const row of rows) {
+        const tr = document.createElement("tr");
+        row.forEach((cell, idx) => {
+          const td = document.createElement("td");
+          if (isDiff && idx === 0) {
+            const span = document.createElement("span");
+            span.className = "status-pill status-" + cell;
+            span.textContent = cell;
+            td.appendChild(span);
+          } else {
+            td.textContent = cell;
+          }
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      wrap.innerHTML = "";
+      wrap.appendChild(table);
     }
 
     async function runQuery() {
@@ -1330,30 +1986,21 @@ ORDER BY ?d ASC</textarea>
           return;
         }
         if (data.kind === "rows") {
-          const table = document.createElement("table");
-          const thead = document.createElement("thead");
-          const hr = document.createElement("tr");
-          for (const col of data.columns) {
-            const th = document.createElement("th");
-            th.textContent = col;
-            hr.appendChild(th);
-          }
-          thead.appendChild(hr);
-          table.appendChild(thead);
-          const tbody = document.createElement("tbody");
-          for (const row of data.rows) {
-            const tr = document.createElement("tr");
-            for (const cell of row) {
-              const td = document.createElement("td");
-              td.textContent = cell;
-              tr.appendChild(td);
-            }
-            tbody.appendChild(tr);
-          }
-          table.appendChild(tbody);
-          wrap.innerHTML = "";
-          wrap.appendChild(table);
+          renderTable(wrap, data.columns, data.rows, false);
           meta.textContent = data.count + " row(s) in " + ms + " ms";
+        } else if (data.kind === "diff") {
+          const summary = document.createElement("pre");
+          summary.className = "plan";
+          summary.style.marginBottom = "10px";
+          summary.textContent = data.text || "";
+          wrap.innerHTML = "";
+          wrap.appendChild(summary);
+          if (Array.isArray(data.rows) && data.rows.length > 0) {
+            const tblWrap = document.createElement("div");
+            renderTable(tblWrap, data.columns, data.rows, true);
+            wrap.appendChild(tblWrap);
+          }
+          meta.textContent = data.count + " delta row(s) in " + ms + " ms";
         } else {
           const pre = document.createElement("pre");
           pre.className = "plan";
@@ -1382,6 +2029,7 @@ ORDER BY ?d ASC</textarea>
       ev.preventDefault();
       setBanner("append-banner", "", "");
       const payload = {
+        frame: document.getElementById("f-frame").value.trim(),
         kind: document.getElementById("f-kind").value.trim(),
         subject: document.getElementById("f-subject").value.trim(),
         dept: document.getElementById("f-dept").value.trim(),
@@ -1403,6 +2051,82 @@ ORDER BY ?d ASC</textarea>
       } catch (e) {
         setBanner("append-banner", "err", String(e));
       }
+    });
+
+    document.getElementById("retract-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      setBanner("retract-banner", "", "");
+      const payload = {
+        frame: document.getElementById("r-frame").value.trim(),
+        aid: document.getElementById("r-aid").value.trim()
+      };
+      try {
+        const res = await fetch("/api/retract", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!data.ok) {
+          setBanner("retract-banner", "err", data.error || "Retract failed");
+          return;
+        }
+        setBanner("retract-banner", "ok", "Retracted via " + data.aid);
+        await loadProfile();
+      } catch (e) {
+        setBanner("retract-banner", "err", String(e));
+      }
+    });
+
+    document.getElementById("fork-btn").addEventListener("click", async () => {
+      setBanner("frame-banner", "", "");
+      const base = document.getElementById("br-base").value.trim() || "main";
+      const name = document.getElementById("br-name").value.trim();
+      try {
+        const res = await fetch("/api/fork", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ base, name })
+        });
+        const data = await res.json();
+        if (!data.ok) { setBanner("frame-banner", "err", data.error || "Fork failed"); return; }
+        setBanner("frame-banner", "ok", `Forked '${data.label}' from '${base}'`);
+        await loadProfile();
+      } catch (e) { setBanner("frame-banner", "err", String(e)); }
+    });
+
+    document.getElementById("pin-btn").addEventListener("click", async () => {
+      setBanner("frame-banner", "", "");
+      const base = document.getElementById("br-base").value.trim() || "main";
+      const name = document.getElementById("br-name").value.trim();
+      const valid_at = document.getElementById("br-valid-at").value.trim();
+      try {
+        const res = await fetch("/api/pin", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ base, name, valid_at })
+        });
+        const data = await res.json();
+        if (!data.ok) { setBanner("frame-banner", "err", data.error || "Pin failed"); return; }
+        setBanner("frame-banner", "ok", `Pinned read-only snapshot '${data.label}'`);
+        await loadProfile();
+      } catch (e) { setBanner("frame-banner", "err", String(e)); }
+    });
+
+    document.getElementById("merge-btn").addEventListener("click", async () => {
+      setBanner("frame-banner", "", "");
+      const source = document.getElementById("br-name").value.trim() || "feature";
+      try {
+        const res = await fetch("/api/merge", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target: "main", source })
+        });
+        const data = await res.json();
+        if (!data.ok) { setBanner("frame-banner", "err", data.error || "Merge failed"); return; }
+        setBanner("frame-banner", "ok", `Merged '${source}' -> main (${data.imported} imported, ${data.resolutions} resolutions, ${data.coexisting_conflicts} conflicts)`);
+        await loadProfile();
+      } catch (e) { setBanner("frame-banner", "err", String(e)); }
     });
 
     document.getElementById("compact-btn").addEventListener("click", async () => {
@@ -1480,14 +2204,19 @@ mod tests {
         let db = ConcurrentAxiom::open(vfs, EngineConfig::new(Identity::from_label("db:st-test")))
             .unwrap();
         seed_demo_if_empty(&db).unwrap();
+        let labels: FrameLabelMap = Arc::new(Mutex::new(BTreeMap::new()));
+        let main_fid = db.read(|eng| eng.main_frame());
+        labels.lock().unwrap().insert(main_fid, "main".to_owned());
+        register_known_label(&db, &labels, "feature");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let db_srv = db.clone();
+        let labels_srv = Arc::clone(&labels);
         let dir_str = dir.to_string_lossy().into_owned();
         let srv = thread::spawn(move || {
-            for _ in 0..7 {
+            for _ in 0..14 {
                 let (stream, _) = listener.accept().unwrap();
-                let _ = handle_http(stream, &db_srv, &dir_str, "db:st-test", addr);
+                let _ = handle_http(stream, &db_srv, &labels_srv, &dir_str, "db:st-test", addr);
             }
         });
 
@@ -1549,6 +2278,72 @@ mod tests {
         ));
         assert!(r7.starts_with("HTTP/1.1 200"), "r7={r7}");
         assert!(r7.contains("\"segments_after\":1"), "r7={r7}");
+
+        // 8. GET /api/frames lists both main and demo feature branch.
+        let r8 = send_raw(&format!("GET /api/frames HTTP/1.1\r\nHost: {addr}\r\n\r\n"));
+        assert!(r8.starts_with("HTTP/1.1 200"), "r8={r8}");
+        assert!(r8.contains("\"label\":\"main\""), "r8={r8}");
+        assert!(r8.contains("\"label\":\"feature\""), "r8={r8}");
+
+        // 9. Structured DIFF("main", "feature") returns exact 2 added rows + 1 removed (from step 6 append on main).
+        let diff_body = r#"{"aql":"DIFF(\"main\", \"feature\")"}"#;
+        let r9 = send_raw(&format!(
+            "POST /api/query HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{diff_body}",
+            diff_body.len()
+        ));
+        assert!(r9.starts_with("HTTP/1.1 200"), "r9={r9}");
+        assert!(r9.contains("\"kind\":\"diff\""), "r9={r9}");
+        assert!(
+            r9.contains("added=2 retracted=0 superseded=0 removed=1"),
+            "r9={r9}"
+        );
+        assert!(r9.contains("\"count\":3"), "r9={r9}");
+        assert!(r9.contains("[\"added\","), "r9={r9}");
+        assert!(r9.contains("[\"removed\","), "r9={r9}");
+
+        // 10. REACH BFS preset works over cyclic graph.
+        let reach_body =
+            r#"{"aql":"REACH(\"rel:edge\", \"parent\", \"child\", \"node-a\" IN \"main\" MAX 4)"}"#;
+        let r10 = send_raw(&format!(
+            "POST /api/query HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reach_body}",
+            reach_body.len()
+        ));
+        assert!(r10.starts_with("HTTP/1.1 200"), "r10={r10}");
+        assert!(r10.contains("\"count\":4"), "r10={r10}");
+
+        // 11. HNSW SIMILAR preset returns matching embeddings.
+        let sim_body = r#"{"aql":"SIMILAR [0.9, 0.2, 0.0, 0.0] TOP 2 IN \"main\" KIND \"doc:emb\" ROLE \"vec\" METRIC COSINE"}"#;
+        let r11 = send_raw(&format!(
+            "POST /api/query HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{sim_body}",
+            sim_body.len()
+        ));
+        assert!(r11.starts_with("HTTP/1.1 200"), "r11={r11}");
+        assert!(r11.contains("\"count\":2"), "r11={r11}");
+
+        // 12. POST /api/fork creates a new branch.
+        let fork_body = r#"{"base":"main","name":"exp1"}"#;
+        let r12 = send_raw(&format!(
+            "POST /api/fork HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{fork_body}",
+            fork_body.len()
+        ));
+        assert!(r12.starts_with("HTTP/1.1 200"), "r12={r12}");
+
+        // 13. POST /api/retract retracts demo-s1 on exp1 (without altering main).
+        let ret_body = r#"{"frame":"exp1","aid":"demo-s1"}"#;
+        let r13 = send_raw(&format!(
+            "POST /api/retract HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ret_body}",
+            ret_body.len()
+        ));
+        assert!(r13.starts_with("HTTP/1.1 200"), "r13={r13}");
+
+        // 14. POST /api/merge merges feature -> main cleanly.
+        let merge_body = r#"{"target":"main","source":"feature"}"#;
+        let r14 = send_raw(&format!(
+            "POST /api/merge HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{merge_body}",
+            merge_body.len()
+        ));
+        assert!(r14.starts_with("HTTP/1.1 200"), "r14={r14}");
+        assert!(r14.contains("\"imported\":2"), "r14={r14}");
 
         srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);

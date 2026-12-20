@@ -150,6 +150,8 @@ struct MemVfsState {
     durable_inodes: BTreeMap<u64, Vec<u8>>,
     /// Fault flag: fail the next `sync_file` or `sync_dir` call.
     fail_next_sync: bool,
+    /// Fault flag: fail the next `sync_dir` call (leaves `sync_file` untouched).
+    fail_next_sync_dir: bool,
 }
 
 /// Deterministic in-memory virtual filesystem with separate live vs. durable state
@@ -176,12 +178,19 @@ impl MemVfs {
         }
         st.durable_inodes = st.live_inodes.clone();
         st.fail_next_sync = false;
+        st.fail_next_sync_dir = false;
     }
 
     /// Forces the next `sync_file` or `sync_dir` call to return `StorageError::InjectedFault`.
     pub fn fail_next_sync(&self) {
         let mut st = self.state.lock().expect("memvfs lock");
         st.fail_next_sync = true;
+    }
+
+    /// Forces the next `sync_dir` call (without affecting `sync_file`) to return `StorageError::InjectedFault`.
+    pub fn fail_next_sync_dir(&self) {
+        let mut st = self.state.lock().expect("memvfs lock");
+        st.fail_next_sync_dir = true;
     }
 
     /// Simulates a torn write on `path` by truncating both live and durable bytes to `keep_bytes`.
@@ -342,8 +351,9 @@ impl Vfs for MemVfs {
 
     fn sync_dir(&self) -> Result<(), StorageError> {
         let mut st = self.state.lock().expect("memvfs lock");
-        if st.fail_next_sync {
+        if st.fail_next_sync || st.fail_next_sync_dir {
             st.fail_next_sync = false;
+            st.fail_next_sync_dir = false;
             return Err(StorageError::InjectedFault(
                 "injected sync_dir failure".to_owned(),
             ));

@@ -4,7 +4,7 @@ use std::path::Path;
 
 use axiom_core::Identity;
 use axiom_engine::{AxiomEngine, EngineConfig};
-use axiom_query::{QueryEngine, QueryResult};
+use axiom_query::{QueryEngine, QueryResult, describe_frame_diff};
 use axiom_storage::{OsVfs, load_latest_manifest};
 
 pub fn run_query(dir: &str, aql: &str, db_id_label: Option<&str>) -> Result<(), String> {
@@ -51,6 +51,16 @@ pub fn run_query(dir: &str, aql: &str, db_id_label: Option<&str>) -> Result<(), 
                 diff.superseded.len(),
                 diff.removed_from_right_view.len()
             );
+            let rows = describe_frame_diff(&engine, &diff);
+            if !rows.is_empty() {
+                println!("status | aid | kind | op | valid | summary");
+                for r in &rows {
+                    println!(
+                        "{} | {} | {} | {:?} | [{}..{}) | {}",
+                        r.status, r.aid, r.kind, r.op, r.t_valid_start, r.t_valid_end, r.summary
+                    );
+                }
+            }
         }
         QueryResult::Assertions(items) => {
             for a in &items {

@@ -12,7 +12,7 @@ use axiom_core::{
 use axiom_engine::{AxiomEngine, EngineConfig};
 use axiom_index::DistanceMetric;
 use axiom_net::{AxiomClient, AxiomServer};
-use axiom_query::{IncrementalView, QueryEngine};
+use axiom_query::{IncrementalAggView, IncrementalView, QueryEngine};
 use axiom_storage::{MemVfs, OsVfs, Vfs, segment_filename};
 
 pub fn run_bench(count: usize, use_os_vfs: bool) -> Result<(), String> {
@@ -673,6 +673,183 @@ fn run_bench_with_vfs<V: Vfs>(vfs: V, mode_name: &str, count: usize) -> Result<(
     let tcp_sync_elapsed = tcp_sync_start.elapsed();
     tcp_server.shutdown();
 
+    // 24. v1.1 Incremental Z-set grouped aggregate refresh (COUNT/SUM/AVG/MIN/MAX).
+    let agg_v_db = Identity::from_label("db:axiom-v11-diff-agg");
+    let mut agg_v_eng =
+        AxiomEngine::open(MemVfs::new(), EngineConfig::new(agg_v_db)).map_err(|e| e.to_string())?;
+    let av_main = agg_v_eng.main_frame();
+    let k_sale = KindId::from_label("sale");
+    let r_dept = RoleId::from_label("dept");
+    let r_amt = RoleId::from_label("amount");
+    agg_v_eng.register_slot_key(k_sale, SlotKeySpec::UniquePerAssertion);
+    for i in 0..200u128 {
+        let ts = agg_v_eng.clock().tick(50_000 + i as u64);
+        let dept = match i % 4 {
+            0 => "books",
+            1 => "games",
+            2 => "music",
+            _ => "films",
+        };
+        let a = Assertion::builder(
+            AssertionId::from_u128(2_000_000 + i),
+            k_sale,
+            AssertionOp::Assert,
+            ts,
+            actor,
+        )
+        .bind(r_dept, Atom::utf8(dept))
+        .bind(r_amt, Atom::int64((i as i64 % 50) + 1))
+        .build()
+        .map_err(|e| e.to_string())?;
+        agg_v_eng.append(av_main, a).map_err(|e| e.to_string())?;
+    }
+    let agg_v_aql = r#"FIND ?d, COUNT(?a), SUM(?a), AVG(?a), MIN(?a), MAX(?a) IN "main" WHERE (kind: "sale", dept: ?d, amount: ?a) GROUP BY ?d"#;
+    let mut agg_view =
+        IncrementalAggView::create(&agg_v_eng, agg_v_aql).map_err(|e| e.to_string())?;
+    let agg_ref_runs = 50usize;
+    let agg_ref_start = Instant::now();
+    for i in 0..agg_ref_runs {
+        let ts = agg_v_eng.clock().tick(51_000 + i as u64);
+        let a = Assertion::builder(
+            AssertionId::from_u128(2_100_000 + i as u128),
+            k_sale,
+            AssertionOp::Assert,
+            ts,
+            actor,
+        )
+        .bind(r_dept, Atom::utf8("books"))
+        .bind(r_amt, Atom::int64(10 + (i as i64)))
+        .build()
+        .map_err(|e| e.to_string())?;
+        agg_v_eng.append(av_main, a).map_err(|e| e.to_string())?;
+        let _ = agg_view.refresh(&agg_v_eng).map_err(|e| e.to_string())?;
+    }
+    let agg_ref_elapsed = agg_ref_start.elapsed();
+
+    // 25. v1.1 Pure-Rust HNSW vector ANN top-10 + measured recall@10 on 1000 x 32-d vectors.
+    fn hnsw_rng(state: &mut u64) -> f32 {
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        ((z >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
+    }
+    let hnsw_dim = 32usize;
+    let hnsw_n = 1_000usize;
+    let k_emb = KindId::from_label("doc:emb");
+    let r_vec = RoleId::from_label("vec");
+    let mut hnsw_idx = axiom_index::VectorIndex::new();
+    let mut hnsw_state = 0xCAFE_BABE_1234_5678u64;
+    let mut hnsw_vecs: Vec<(AssertionId, Vec<f32>)> = Vec::with_capacity(hnsw_n);
+    let mut hnsw_clock = axiom_core::HlcClock::new(1);
+    let hnsw_build_start = Instant::now();
+    for i in 0..hnsw_n {
+        let v: Vec<f32> = (0..hnsw_dim).map(|_| hnsw_rng(&mut hnsw_state)).collect();
+        let aid = AssertionId::from_u128(3_000_000 + i as u128);
+        let vec_atom = Atom::Lit(axiom_core::Literal::VecF32(
+            v.iter()
+                .map(|&x| axiom_core::CanonicalF32::new(x))
+                .collect(),
+        ));
+        let a = Assertion::builder(
+            aid,
+            k_emb,
+            AssertionOp::Assert,
+            hnsw_clock.tick(i as u64),
+            actor,
+        )
+        .bind(
+            r_subject,
+            Atom::reference(Identity::from_u128(3_000_000 + i as u128)),
+        )
+        .bind(r_vec, vec_atom)
+        .build()
+        .map_err(|e| e.to_string())?;
+        hnsw_idx.insert(&a, r_subject);
+        hnsw_vecs.push((aid, v));
+    }
+    let hnsw_build_elapsed = hnsw_build_start.elapsed();
+    let hnsw_queries = 25usize;
+    let mut hnsw_hits = 0usize;
+    let hnsw_q_start = Instant::now();
+    for _ in 0..hnsw_queries {
+        let q: Vec<f32> = (0..hnsw_dim).map(|_| hnsw_rng(&mut hnsw_state)).collect();
+        let ann = hnsw_idx.search_filtered(k_emb, r_vec, &q, 10, DistanceMetric::Cosine, |_| true);
+        let q_norm: f64 = q
+            .iter()
+            .map(|&x| f64::from(x) * f64::from(x))
+            .sum::<f64>()
+            .sqrt();
+        let mut exact: Vec<(AssertionId, f64)> = hnsw_vecs
+            .iter()
+            .map(|(id, v)| {
+                let dot: f64 = v
+                    .iter()
+                    .zip(&q)
+                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                    .sum();
+                let vn: f64 = v
+                    .iter()
+                    .map(|&x| f64::from(x) * f64::from(x))
+                    .sum::<f64>()
+                    .sqrt();
+                (*id, dot / (vn * q_norm))
+            })
+            .collect();
+        exact.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let top10: std::collections::BTreeSet<AssertionId> =
+            exact.iter().take(10).map(|(id, _)| *id).collect();
+        hnsw_hits += ann.iter().filter(|(id, _, _)| top10.contains(id)).count();
+    }
+    let hnsw_q_elapsed = hnsw_q_start.elapsed();
+    let hnsw_recall = hnsw_hits as f64 / (hnsw_queries * 10) as f64;
+    // Measure pure HNSW query latency without brute-force exact check.
+    let hnsw_pure_runs = 100usize;
+    let hnsw_pure_q: Vec<f32> = (0..hnsw_dim).map(|_| hnsw_rng(&mut hnsw_state)).collect();
+    let hnsw_pure_start = Instant::now();
+    for _ in 0..hnsw_pure_runs {
+        let _ = hnsw_idx.search_filtered(
+            k_emb,
+            r_vec,
+            &hnsw_pure_q,
+            10,
+            DistanceMetric::Cosine,
+            |_| true,
+        );
+    }
+    let hnsw_pure_elapsed = hnsw_pure_start.elapsed();
+    let _ = hnsw_q_elapsed;
+
+    // 26. v1.1 Recursive cycle-safe AQL REACH BFS over 200-node cyclic graph.
+    let reach_db = Identity::from_label("db:axiom-v11-reach");
+    let mut reach_eng =
+        AxiomEngine::open(MemVfs::new(), EngineConfig::new(reach_db)).map_err(|e| e.to_string())?;
+    let r_main = reach_eng.main_frame();
+    reach_eng.register_slot_key(k_edge, SlotKeySpec::roles([r_parent, r_child]));
+    for i in 0..200u128 {
+        let ts = reach_eng.clock().tick(60_000 + i as u64);
+        let a = Assertion::builder(
+            AssertionId::from_u128(4_000_000 + i),
+            k_edge,
+            AssertionOp::Assert,
+            ts,
+            actor,
+        )
+        .bind(r_parent, Atom::int64(i as i64))
+        .bind(r_child, Atom::int64(((i + 1) % 200) as i64))
+        .build()
+        .map_err(|e| e.to_string())?;
+        reach_eng.append(r_main, a).map_err(|e| e.to_string())?;
+    }
+    let reach_aql = r#"REACH("bench:edge", "parent", "child", 0 IN "main" MAX 50)"#;
+    let reach_runs = 50usize;
+    let reach_start = Instant::now();
+    for _ in 0..reach_runs {
+        let _ = QueryEngine::execute(&reach_eng, reach_aql).map_err(|e| e.to_string())?;
+    }
+    let reach_elapsed = reach_start.elapsed();
+
     println!(
         "=== Axiom v{} Benchmarks ({mode_name}, count={count}) ===",
         env!("CARGO_PKG_VERSION")
@@ -840,6 +1017,29 @@ fn run_bench_with_vfs<V: Vfs>(vfs: V, mode_name: &str, count: usize) -> Result<(
         tcp_sync_elapsed.as_secs_f64() * 1000.0,
         tcp_sync_runs as f64 / tcp_sync_elapsed.as_secs_f64().max(1e-9),
         tcp_sync_elapsed.as_secs_f64() * 1_000_000.0 / tcp_sync_runs as f64
+    );
+    println!(
+        "  diff_agg_refresh   : {:>6} deltas in {:>8.2} ms ({:>10.0} ref/s, {:>8.1} us/delta)",
+        agg_ref_runs,
+        agg_ref_elapsed.as_secs_f64() * 1000.0,
+        agg_ref_runs as f64 / agg_ref_elapsed.as_secs_f64().max(1e-9),
+        agg_ref_elapsed.as_secs_f64() * 1_000_000.0 / agg_ref_runs as f64
+    );
+    println!(
+        "  hnsw_vector_ann_10 : {:>6} runs in {:>8.2} ms ({:>10.0} q/s, {:>8.1} us/q, build={:.1}ms, recall@10={:.3})",
+        hnsw_pure_runs,
+        hnsw_pure_elapsed.as_secs_f64() * 1000.0,
+        hnsw_pure_runs as f64 / hnsw_pure_elapsed.as_secs_f64().max(1e-9),
+        hnsw_pure_elapsed.as_secs_f64() * 1_000_000.0 / hnsw_pure_runs as f64,
+        hnsw_build_elapsed.as_secs_f64() * 1000.0,
+        hnsw_recall
+    );
+    println!(
+        "  aql_reach_bfs      : {:>6} runs in {:>8.2} ms ({:>10.0} q/s, {:>8.1} us/q)",
+        reach_runs,
+        reach_elapsed.as_secs_f64() * 1000.0,
+        reach_runs as f64 / reach_elapsed.as_secs_f64().max(1e-9),
+        reach_elapsed.as_secs_f64() * 1_000_000.0 / reach_runs as f64
     );
     let strata = engine.dual_strata_stats();
     println!(

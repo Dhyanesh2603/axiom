@@ -10,7 +10,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use axiom_concurrency::ConcurrentAxiom;
-use axiom_query::{IncrementalView, QueryEngine, QueryResult};
+use axiom_query::{IncrementalView, QueryEngine, QueryResult, describe_frame_diff};
 use axiom_storage::Vfs;
 
 use crate::error::NetError;
@@ -216,29 +216,27 @@ fn dispatch_frame<V: Vfs + Send + Sync + 'static>(
             Err(e) => err_frame(e.to_string()),
         },
         WireOp::DiffFrames => match decode_frame_pair(&req.payload) {
-            Ok((left, right)) => match db.read(|eng| eng.diff(left, right)) {
-                Ok(diff) => WireFrame {
+            Ok((left, right)) => match db.read(|eng| {
+                eng.diff(left, right)
+                    .map(|diff| format_diff_text(eng, &diff))
+            }) {
+                Ok(text) => WireFrame {
                     stream_id: sid,
                     op: WireOp::Ok,
-                    payload: format!(
-                        "added={} retracted={} superseded={} removed={}",
-                        diff.added.len(),
-                        diff.retracted.len(),
-                        diff.superseded.len(),
-                        diff.removed_from_right_view.len()
-                    )
-                    .into_bytes(),
+                    payload: text.into_bytes(),
                 },
                 Err(e) => err_frame(e.to_string()),
             },
             Err(e) => err_frame(e.to_string()),
         },
         WireOp::QueryAql => match String::from_utf8(req.payload) {
-            Ok(aql) => match db.read(|eng| QueryEngine::execute(eng, &aql)) {
-                Ok(res) => WireFrame {
+            Ok(aql) => match db.read(|eng| {
+                QueryEngine::execute(eng, &aql).map(|res| format_query_result(eng, res))
+            }) {
+                Ok(text) => WireFrame {
                     stream_id: sid,
                     op: WireOp::Ok,
-                    payload: format_query_result(res).into_bytes(),
+                    payload: text.into_bytes(),
                 },
                 Err(e) => err_frame(e.to_string()),
             },
@@ -353,7 +351,30 @@ fn dispatch_frame<V: Vfs + Send + Sync + 'static>(
     }
 }
 
-fn format_query_result(res: QueryResult) -> String {
+fn format_diff_text<V: axiom_storage::Vfs>(
+    engine: &axiom_engine::AxiomEngine<V>,
+    d: &axiom_core::FrameDiff,
+) -> String {
+    let mut lines = vec![format!(
+        "added={} retracted={} superseded={} removed={}",
+        d.added.len(),
+        d.retracted.len(),
+        d.superseded.len(),
+        d.removed_from_right_view.len()
+    )];
+    for r in describe_frame_diff(engine, d) {
+        lines.push(format!(
+            "  {} | {} | {} | {:?} | {}",
+            r.status, r.aid, r.kind, r.op, r.summary
+        ));
+    }
+    lines.join("\n")
+}
+
+fn format_query_result<V: axiom_storage::Vfs>(
+    engine: &axiom_engine::AxiomEngine<V>,
+    res: QueryResult,
+) -> String {
     match res {
         QueryResult::Rows { columns, rows } => {
             let mut lines = vec![columns.join(" | ")];
@@ -364,13 +385,7 @@ fn format_query_result(res: QueryResult) -> String {
             lines.push(format!("({} row(s))", rows.len()));
             lines.join("\n")
         }
-        QueryResult::Diff(d) => format!(
-            "added={} retracted={} superseded={} removed={}",
-            d.added.len(),
-            d.retracted.len(),
-            d.superseded.len(),
-            d.removed_from_right_view.len()
-        ),
+        QueryResult::Diff(d) => format_diff_text(engine, &d),
         QueryResult::Assertions(a) => format!("{} assertion(s)", a.len()),
         QueryResult::Timeline(t) => format!("{} timeline entry(s)", t.len()),
         QueryResult::Explain(p) => p,

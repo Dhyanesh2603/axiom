@@ -1,6 +1,8 @@
 //! Unified `QueryEngine` executing all AQL statement forms against `AxiomEngine<V>`.
 
-use axiom_core::{Assertion, Atom, FrameDiff, TimelineEntry};
+use std::collections::{BTreeSet, VecDeque};
+
+use axiom_core::{Assertion, AssertionOp, Atom, FrameDiff, Literal, TimelineEntry};
 use axiom_engine::AxiomEngine;
 use axiom_storage::Vfs;
 
@@ -63,6 +65,32 @@ impl QueryEngine {
             LogicalPlan::Timeline { entity, frame } => {
                 Ok(format!("TimelineScan({entity} IN {frame})"))
             }
+            LogicalPlan::Similar {
+                query_bits,
+                top_k,
+                frame,
+                target,
+                metric,
+            } => {
+                let scope = match target {
+                    Some((k, r)) => format!("kind={k}, role={r}"),
+                    None => "all_buckets".to_owned(),
+                };
+                Ok(format!(
+                    "HnswVectorSearch(frame={frame}, {scope}, dim={}, top_k={top_k}, metric={metric:?})",
+                    query_bits.len()
+                ))
+            }
+            LogicalPlan::Reach {
+                kind,
+                parent_role,
+                child_role,
+                frame,
+                max_depth,
+                ..
+            } => Ok(format!(
+                "CycleSafeBfs(frame={frame}, kind={kind}, parent={parent_role}, child={child_role}, max_depth={max_depth})"
+            )),
             LogicalPlan::Explain(inner) => Self::explain_ir(engine, inner),
         }
     }
@@ -93,6 +121,78 @@ impl QueryEngine {
             LogicalPlan::Timeline { entity, frame } => Ok(QueryResult::Timeline(
                 engine.project_timeline(*frame, *entity)?,
             )),
+            LogicalPlan::Similar {
+                query_bits,
+                top_k,
+                frame,
+                target,
+                metric,
+            } => {
+                let query_vec: Vec<f32> = query_bits.iter().map(|&b| f32::from_bits(b)).collect();
+                let matches = match target {
+                    Some((kind, role)) => {
+                        engine.project_nearest(*frame, *kind, *role, &query_vec, *top_k, *metric)?
+                    }
+                    None => engine.project_nearest_any(*frame, &query_vec, *top_k, *metric)?,
+                };
+                let rows = matches
+                    .into_iter()
+                    .map(|m| {
+                        vec![
+                            Atom::Ref(m.aid.as_identity()),
+                            m.entity.map(Atom::Ref).unwrap_or(Atom::Lit(Literal::Null)),
+                            Atom::float64(f64::from(m.score)),
+                        ]
+                    })
+                    .collect();
+                Ok(QueryResult::Rows {
+                    columns: vec!["aid".to_owned(), "entity".to_owned(), "score".to_owned()],
+                    rows,
+                })
+            }
+            LogicalPlan::Reach {
+                kind,
+                parent_role,
+                child_role,
+                start,
+                frame,
+                max_depth,
+            } => {
+                let mut visited: BTreeSet<Atom> = BTreeSet::new();
+                let mut queue: VecDeque<(Atom, usize)> = VecDeque::new();
+                let mut discovered: Vec<(usize, Atom)> = Vec::new();
+                visited.insert(start.clone());
+                queue.push_back((start.clone(), 0));
+                discovered.push((0, start.clone()));
+
+                while let Some((node, depth)) = queue.pop_front() {
+                    if depth >= *max_depth {
+                        continue;
+                    }
+                    let edges = engine.project_hypergraph(*frame, *parent_role, &node)?;
+                    for edge in edges {
+                        if edge.kind != *kind || edge.op != AssertionOp::Assert {
+                            continue;
+                        }
+                        if let Some(child) = edge.bindings.get(child_role)
+                            && visited.insert(child.clone())
+                        {
+                            let next_depth = depth + 1;
+                            discovered.push((next_depth, child.clone()));
+                            queue.push_back((child.clone(), next_depth));
+                        }
+                    }
+                }
+                discovered.sort();
+                let rows = discovered
+                    .into_iter()
+                    .map(|(depth, node)| vec![node, Atom::uint64(depth as u64)])
+                    .collect();
+                Ok(QueryResult::Rows {
+                    columns: vec!["node".to_owned(), "depth".to_owned()],
+                    rows,
+                })
+            }
             LogicalPlan::HypergraphQuery(q) => {
                 let plan = plan_query(engine, q)?;
                 let raw_rows = execute_wcoj(engine, q, &plan.var_order, &plan.pushed_filters)?;
@@ -186,5 +286,94 @@ impl QueryEngine {
                 }
             }
         }
+    }
+}
+
+/// Structured assertion-level entry produced when expanding a [`FrameDiff`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffRow {
+    pub status: &'static str,
+    pub aid: axiom_core::AssertionId,
+    pub kind: axiom_core::KindId,
+    pub op: AssertionOp,
+    pub t_valid_start: i64,
+    pub t_valid_end: i64,
+    pub binding_count: usize,
+    pub summary: String,
+}
+
+/// Expands a [`FrameDiff`] into deterministic assertion-level [`DiffRow`] entries
+/// (added, retracted, superseded, removed_from_right_view) for CLI, REPL, TCP, and Studio.
+pub fn describe_frame_diff<V: Vfs>(engine: &AxiomEngine<V>, diff: &FrameDiff) -> Vec<DiffRow> {
+    let mut rows = Vec::new();
+    let sections: [(&'static str, &[axiom_core::AssertionId]); 4] = [
+        ("added", &diff.added),
+        ("retracted", &diff.retracted),
+        ("superseded", &diff.superseded),
+        ("removed", &diff.removed_from_right_view),
+    ];
+    for (status, aids) in sections {
+        for &aid in aids {
+            if let Some(a) = engine.get_assertion(aid) {
+                let summary = a
+                    .bindings
+                    .values()
+                    .take(4)
+                    .map(format_atom_summary)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                rows.push(DiffRow {
+                    status,
+                    aid,
+                    kind: a.kind,
+                    op: a.op,
+                    t_valid_start: a.t_valid.start(),
+                    t_valid_end: a.t_valid.end(),
+                    binding_count: a.bindings.len(),
+                    summary,
+                });
+            } else {
+                rows.push(DiffRow {
+                    status,
+                    aid,
+                    kind: axiom_core::KindId::from_label("unknown"),
+                    op: AssertionOp::Assert,
+                    t_valid_start: 0,
+                    t_valid_end: 0,
+                    binding_count: 0,
+                    summary: String::new(),
+                });
+            }
+        }
+    }
+    rows
+}
+
+fn format_atom_summary(atom: &Atom) -> String {
+    match atom {
+        Atom::Ref(id) => format!("@{id}"),
+        Atom::Lit(Literal::Null) => "null".to_owned(),
+        Atom::Lit(Literal::Bool(b)) => b.to_string(),
+        Atom::Lit(Literal::Int64(v)) => v.to_string(),
+        Atom::Lit(Literal::UInt64(v)) => format!("{v}u"),
+        Atom::Lit(Literal::Float64(v)) => format!("{}", v.get()),
+        Atom::Lit(Literal::Decimal128(v)) => format!("{v}d"),
+        Atom::Lit(Literal::Timestamp(v)) => format!("ts({v})"),
+        Atom::Lit(Literal::Utf8(s)) => {
+            if s.len() > 32 {
+                let end = s
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .take_while(|&i| i <= 32)
+                    .last()
+                    .unwrap_or(0);
+                format!("\"{}...\"", &s[..end])
+            } else {
+                format!("\"{s}\"")
+            }
+        }
+        Atom::Lit(Literal::Bytes(b)) => format!("bytes[{}]", b.len()),
+        Atom::Lit(Literal::VecF32(v)) => format!("vec[d={}]", v.len()),
+        Atom::Lit(Literal::BlobRef { byte_len, .. }) => format!("blob[{byte_len}B]"),
     }
 }
