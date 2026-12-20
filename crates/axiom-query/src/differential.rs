@@ -49,7 +49,7 @@ pub struct IncrementalView {
     columns: Vec<String>,
     last_closure: CausalBitmap,
     last_superseded: CausalBitmap,
-    index_generation: u64,
+    index_epoch: Option<(u64, u64)>,
     active_by_pattern: Vec<BTreeMap<AssertionId, Assertion>>,
     cached_tries: Vec<PatternTrie>,
     rows: BTreeMap<Vec<Atom>, i64>,
@@ -79,6 +79,11 @@ impl IncrementalView {
                     .to_owned(),
             ));
         };
+        if query.order_by.is_some() || query.limit.is_some() {
+            return Err(QueryError::Validation(
+                "IncrementalView does not support ORDER BY or LIMIT".to_owned(),
+            ));
+        }
 
         let plan = plan_query(engine, &query)?;
         let var_order = plan.var_order;
@@ -140,7 +145,7 @@ impl IncrementalView {
             proj_indices,
             last_closure,
             last_superseded,
-            index_generation: engine.index().generation(),
+            index_epoch: Some(engine.index().epoch()),
             active_by_pattern,
             cached_tries,
             rows,
@@ -165,13 +170,13 @@ impl IncrementalView {
     /// incrementally maintained [`PatternTuples`] and exact telescoping semi-naive WCOJ.
     pub fn refresh<V: Vfs>(&mut self, engine: &AxiomEngine<V>) -> Result<ViewDelta, QueryError> {
         let (cur_closure, cur_superseded) = engine.frame_bitmaps(self.frame_id)?;
-        let cur_gen = engine.index().generation();
+        let cur_epoch = Some(engine.index().epoch());
         let valid_at = engine.get_frame(self.frame_id).and_then(|f| f.valid_at);
 
         let mut ins_assertions = Vec::new();
         let mut del_assertions = Vec::new();
 
-        if cur_gen != self.index_generation {
+        if cur_epoch != self.index_epoch {
             // Index was rebuilt (compaction/GC/schema change/checkpoint reload):
             // reconcile directly by stable AssertionId instead of dense SeqId bitmaps.
             let mut active_now: BTreeMap<AssertionId, &Assertion> = BTreeMap::new();
@@ -258,7 +263,7 @@ impl IncrementalView {
         if delta_assertions_processed == 0 {
             self.last_closure = cur_closure.clone();
             self.last_superseded = cur_superseded.clone();
-            self.index_generation = cur_gen;
+            self.index_epoch = cur_epoch;
             return Ok(ViewDelta {
                 inserted_rows: Vec::new(),
                 deleted_rows: Vec::new(),
@@ -380,7 +385,7 @@ impl IncrementalView {
 
         self.last_closure = cur_closure.clone();
         self.last_superseded = cur_superseded.clone();
-        self.index_generation = cur_gen;
+        self.index_epoch = cur_epoch;
 
         Ok(ViewDelta {
             inserted_rows,
@@ -535,6 +540,26 @@ impl IncrementalView {
                 "AXVW projection must be variable list".to_owned(),
             ));
         };
+        if !matches!(query.frame, IrFrameExpr::Named(_)) {
+            return Err(QueryError::Validation(
+                "AXVW query must target a single named frame".to_owned(),
+            ));
+        }
+        if query.order_by.is_some() || query.limit.is_some() {
+            return Err(QueryError::Validation(
+                "AXVW query cannot specify ORDER BY or LIMIT".to_owned(),
+            ));
+        }
+        let vo_set: std::collections::BTreeSet<&str> =
+            var_order.iter().map(String::as_str).collect();
+        if vo_set.len() != var_order.len()
+            || vo_set.len() != query.all_vars.len()
+            || !query.all_vars.iter().all(|v| vo_set.contains(v.as_str()))
+        {
+            return Err(QueryError::Validation(
+                "AXVW var_order does not match query variables".to_owned(),
+            ));
+        }
         let columns = proj_vars.clone();
         let proj_indices: Vec<usize> = columns
             .iter()
@@ -588,6 +613,12 @@ impl IncrementalView {
         let mut rows = BTreeMap::new();
         for _ in 0..row_count {
             let cols = r.read_u32_le()? as usize;
+            if cols != columns.len() {
+                return Err(QueryError::Validation(format!(
+                    "AXVW row column count {cols} does not match projection length {}",
+                    columns.len()
+                )));
+            }
             r.checked_capacity(cols, 1)?;
             let mut row = Vec::with_capacity(cols);
             for _ in 0..cols {
@@ -610,7 +641,7 @@ impl IncrementalView {
             last_closure,
             last_superseded,
             // Force AssertionId reconciliation on first refresh after loading a checkpoint.
-            index_generation: 0,
+            index_epoch: None,
             active_by_pattern,
             cached_tries,
             rows,

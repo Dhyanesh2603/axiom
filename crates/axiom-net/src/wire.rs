@@ -6,8 +6,8 @@
 use std::io::{Read, Write};
 
 use axiom_codec::{
-    ByteReader, ByteWriter, SymbolTable, crc32c, decode_assertion_block, decode_symbol_table_block,
-    encode_assertion_block, encode_symbol_table_block,
+    ByteReader, ByteWriter, SymbolTable, crc32c, crc32c_append, decode_assertion_block,
+    decode_symbol_table_block, encode_assertion_block, encode_symbol_table_block,
 };
 use axiom_core::{Assertion, AssertionId, FrameId};
 use axiom_engine::AxiomEngine;
@@ -168,6 +168,13 @@ pub fn read_wire_frame_with_poll<R: Read>(
     let mut deadline = None;
     let mut offset = 0usize;
     while offset < HEADER_LEN {
+        if offset > 0 && (should_stop() || deadline.is_some_and(|d| std::time::Instant::now() >= d))
+        {
+            return Err(NetError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out or stopped reading AXNP header",
+            )));
+        }
         match reader.read(&mut header[offset..]) {
             Ok(0) => {
                 return Err(NetError::Io(std::io::Error::new(
@@ -212,6 +219,12 @@ fn read_exact_with_deadline<R: Read>(
     };
     let mut offset = 0usize;
     while offset < buf.len() {
+        if should_stop() || std::time::Instant::now() >= deadline {
+            return Err(NetError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out or stopped reading AXNP frame body",
+            )));
+        }
         match reader.read(&mut buf[offset..]) {
             Ok(0) => {
                 return Err(NetError::Io(std::io::Error::new(
@@ -233,6 +246,24 @@ fn read_exact_with_deadline<R: Read>(
         }
     }
     Ok(())
+}
+
+fn read_payload_incremental<R: Read>(
+    reader: &mut R,
+    payload_len: usize,
+    poll: Option<(&dyn Fn() -> bool, std::time::Instant)>,
+) -> Result<Vec<u8>, NetError> {
+    const CHUNK_CAP: usize = 64 * 1024;
+    let mut payload = Vec::with_capacity(payload_len.min(CHUNK_CAP));
+    let mut scratch = [0u8; 8192];
+    let mut remaining = payload_len;
+    while remaining > 0 {
+        let to_read = remaining.min(scratch.len());
+        read_exact_with_deadline(reader, &mut scratch[..to_read], poll)?;
+        payload.extend_from_slice(&scratch[..to_read]);
+        remaining -= to_read;
+    }
+    Ok(payload)
 }
 
 fn read_wire_frame_after_header<R: Read>(
@@ -258,18 +289,16 @@ fn read_wire_frame_after_header<R: Read>(
         )));
     }
 
-    let mut payload = vec![0u8; payload_len];
-    if payload_len > 0 {
-        read_exact_with_deadline(reader, &mut payload, poll)?;
-    }
+    let payload = if payload_len > 0 {
+        read_payload_incremental(reader, payload_len, poll)?
+    } else {
+        Vec::new()
+    };
     let mut crc_bytes = [0u8; 4];
     read_exact_with_deadline(reader, &mut crc_bytes, poll)?;
     let stored_crc = u32::from_le_bytes(crc_bytes);
 
-    let mut crc_buf = Vec::with_capacity(HEADER_LEN + payload_len);
-    crc_buf.extend_from_slice(&header);
-    crc_buf.extend_from_slice(&payload);
-    let computed = crc32c(&crc_buf);
+    let computed = crc32c_append(crc32c(&header), &payload);
     if stored_crc != computed {
         return Err(NetError::Protocol(format!(
             "wire CRC32C mismatch: expected {computed:#010x}, found {stored_crc:#010x}"

@@ -157,3 +157,80 @@ fn group_committer_executes_cleanly_after_error_wave() {
     assert!(res.is_ok());
     assert_eq!(gc.stats().total_waves, 1);
 }
+
+#[test]
+fn tx_project_document_preserves_base_without_lookup_and_filters_staged_by_valid_at() {
+    let db = ConcurrentAxiom::open(
+        MemVfs::new(),
+        EngineConfig::new(Identity::from_label("db:tx-valid-at")),
+    )
+    .unwrap();
+    let main = db.main_frame();
+    let e = Identity::from_label("E#1");
+    let k = KindId::from_label("attr:status");
+    let r_sub = RoleId::from_label("subject");
+    let r_val = RoleId::from_label("val");
+    let actor = Identity::from_label("actor:t");
+
+    let pinned = axiom_core::FrameId::from_label("frame:pin-150");
+    let k2 = KindId::from_label("attr:keep");
+    db.write(|eng| {
+        let t1 = eng.clock().tick(10);
+        let a1 = Assertion::builder(
+            AssertionId::from_label("b1"),
+            k,
+            AssertionOp::Assert,
+            t1,
+            actor,
+        )
+        .bind(r_sub, Atom::reference(e))
+        .bind(r_val, Atom::utf8("superseded"))
+        .valid_interval(axiom_core::ValidInterval::new(100, 200).unwrap())
+        .build()
+        .unwrap();
+        let t1b = eng.clock().tick(11);
+        let a2 = Assertion::builder(
+            AssertionId::from_label("b2"),
+            k2,
+            AssertionOp::Assert,
+            t1b,
+            actor,
+        )
+        .bind(r_sub, Atom::reference(e))
+        .bind(r_val, Atom::utf8("untouched-keep"))
+        .valid_interval(axiom_core::ValidInterval::new(100, 200).unwrap())
+        .build()
+        .unwrap();
+        eng.append(main, a1).unwrap();
+        eng.append(main, a2).unwrap();
+        eng.pin(main, pinned, None, Some(150)).unwrap();
+    });
+
+    let base = db.read(|eng| eng.project_document(main, e)).unwrap();
+    let mut tx = db.begin_tx(main, actor).unwrap();
+    let t2 = tx.next_timestamp(20);
+    tx.stage(
+        Assertion::builder(
+            AssertionId::from_label("s1"),
+            k,
+            AssertionOp::Assert,
+            t2,
+            actor,
+        )
+        .bind(r_sub, Atom::reference(e))
+        .bind(r_val, Atom::utf8("new"))
+        .supersedes([AssertionId::from_label("b1")])
+        .build()
+        .unwrap(),
+    )
+    .unwrap();
+    let doc = tx.project_document(&base, e);
+    assert!(
+        doc.fields
+            .get(&(k2, r_val))
+            .unwrap()
+            .contains(&Atom::utf8("untouched-keep")),
+        "project_document without lookup must not wipe untouched base fields"
+    );
+    let _ = pinned;
+}

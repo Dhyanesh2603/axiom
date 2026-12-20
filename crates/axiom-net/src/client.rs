@@ -20,6 +20,9 @@ impl AxiomClient {
     pub fn connect(addr: SocketAddr) -> Result<Self, NetError> {
         let stream = TcpStream::connect(addr)?;
         let _ = stream.set_nodelay(true);
+        let timeout = Some(std::time::Duration::from_secs(30));
+        let _ = stream.set_read_timeout(timeout);
+        let _ = stream.set_write_timeout(timeout);
         Ok(Self {
             stream,
             next_stream_id: 1,
@@ -75,25 +78,49 @@ impl AxiomClient {
     pub fn append_batch(&mut self, fid: FrameId, assertions: &[Assertion]) -> Result<(), NetError> {
         let sid = self.alloc_stream_id();
         let payload = encode_append_batch_payload(fid, assertions)?;
-        let _ = self.call(sid, WireOp::AppendBatch, payload)?;
+        let resp = self.call(sid, WireOp::AppendBatch, payload)?;
+        if resp.op != WireOp::Ok {
+            return Err(NetError::Protocol(format!(
+                "expected Ok, got {:?}",
+                resp.op
+            )));
+        }
         Ok(())
     }
 
     pub fn fork(&mut self, base: FrameId, new_fid: FrameId) -> Result<(), NetError> {
         let sid = self.alloc_stream_id();
-        let _ = self.call(sid, WireOp::ForkFrame, encode_frame_pair(base, new_fid))?;
+        let resp = self.call(sid, WireOp::ForkFrame, encode_frame_pair(base, new_fid))?;
+        if resp.op != WireOp::Ok {
+            return Err(NetError::Protocol(format!(
+                "expected Ok, got {:?}",
+                resp.op
+            )));
+        }
         Ok(())
     }
 
     pub fn diff(&mut self, left: FrameId, right: FrameId) -> Result<String, NetError> {
         let sid = self.alloc_stream_id();
         let resp = self.call(sid, WireOp::DiffFrames, encode_frame_pair(left, right))?;
+        if resp.op != WireOp::Ok {
+            return Err(NetError::Protocol(format!(
+                "expected Ok, got {:?}",
+                resp.op
+            )));
+        }
         Ok(String::from_utf8_lossy(&resp.payload).into_owned())
     }
 
     pub fn query_aql(&mut self, aql: &str) -> Result<String, NetError> {
         let sid = self.alloc_stream_id();
         let resp = self.call(sid, WireOp::QueryAql, aql.as_bytes().to_vec())?;
+        if resp.op != WireOp::Ok {
+            return Err(NetError::Protocol(format!(
+                "expected Ok, got {:?}",
+                resp.op
+            )));
+        }
         Ok(String::from_utf8_lossy(&resp.payload).into_owned())
     }
 
@@ -103,6 +130,12 @@ impl AxiomClient {
             WireOp::SubscribeView,
             aql.as_bytes().to_vec(),
         )?;
+        if resp.op != WireOp::Ok {
+            return Err(NetError::Protocol(format!(
+                "expected Ok, got {:?}",
+                resp.op
+            )));
+        }
         if resp.payload.len() != 8 {
             return Err(NetError::Protocol(
                 "invalid SubscribeView response".to_owned(),
@@ -127,6 +160,12 @@ impl AxiomClient {
     pub fn profile(&mut self) -> Result<ServerProfile, NetError> {
         let sid = self.alloc_stream_id();
         let resp = self.call(sid, WireOp::Profile, Vec::new())?;
+        if resp.op != WireOp::Ok {
+            return Err(NetError::Protocol(format!(
+                "expected Ok, got {:?}",
+                resp.op
+            )));
+        }
         ServerProfile::decode(&resp.payload)
     }
 

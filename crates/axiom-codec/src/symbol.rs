@@ -82,7 +82,7 @@ impl SymbolTable {
         self.id_to_sym.insert(id, sym);
         self.sym_to_entry.insert(sym, SymbolEntry { id, label });
         if sym.0 >= self.next_sym {
-            self.next_sym = sym.0.checked_add(1).ok_or(CodecError::LengthOverflow)?;
+            self.next_sym = sym.0.saturating_add(1);
         }
         Ok(())
     }

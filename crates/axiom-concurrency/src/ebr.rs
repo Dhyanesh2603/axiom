@@ -82,11 +82,10 @@ impl EpochCollector {
     /// Retires `value` for deferred destruction once all active guards advance past
     /// the current epoch, and advances `global_epoch`.
     pub fn retire<T: Send + Sync + 'static>(&self, value: T) {
+        let mut bag = self.retired.lock().expect("ebr retired lock");
         let retire_epoch = self.global_epoch.fetch_add(1, Ordering::SeqCst);
-        self.retired
-            .lock()
-            .expect("ebr retired lock")
-            .push_back((retire_epoch, Box::new(value)));
+        bag.push_back((retire_epoch, Box::new(value)));
+        drop(bag);
         self.total_retired.fetch_add(1, Ordering::Relaxed);
     }
 

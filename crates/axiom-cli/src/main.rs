@@ -35,18 +35,45 @@ fn print_usage() {
     eprintln!("  axiom --help");
 }
 
-fn parse_flag_value(args: &[String], flag: &str) -> Result<Option<String>, String> {
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == flag {
-            let val = args
-                .get(i + 1)
-                .ok_or_else(|| format!("missing value for {flag}"))?;
-            return Ok(Some(val.clone()));
+struct ParsedFlags {
+    values: Vec<(String, String)>,
+    bools: Vec<String>,
+}
+
+impl ParsedFlags {
+    fn parse(args: &[String], value_flags: &[&str], bool_flags: &[&str]) -> Result<Self, String> {
+        let mut values = Vec::new();
+        let mut bools = Vec::new();
+        let mut i = 0;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            if value_flags.contains(&arg) {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("missing value for {arg}"))?;
+                values.push((arg.to_owned(), val.clone()));
+                i += 2;
+            } else if bool_flags.contains(&arg) {
+                bools.push(arg.to_owned());
+                i += 1;
+            } else {
+                return Err(format!("unexpected argument or unknown flag '{arg}'"));
+            }
         }
-        i += 1;
+        Ok(Self { values, bools })
     }
-    Ok(None)
+
+    fn get(&self, flag: &str) -> Option<&str> {
+        self.values
+            .iter()
+            .rev()
+            .find(|(k, _)| k == flag)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn has(&self, flag: &str) -> bool {
+        self.bools.iter().any(|k| k == flag)
+    }
 }
 
 fn run() -> Result<(), String> {
@@ -61,28 +88,29 @@ fn run() -> Result<(), String> {
             let dir = args
                 .get(1)
                 .ok_or_else(|| "usage: axiom inspect <dir>".to_owned())?;
+            ParsedFlags::parse(&args[2..], &[], &[])?;
             inspect::run_inspect(dir)
         }
         "verify" => {
             let dir = args
                 .get(1)
                 .ok_or_else(|| "usage: axiom verify <dir> [--db-id <label>]".to_owned())?;
-            let db_id_label = parse_flag_value(&args[2..], "--db-id")?;
-            verify::run_verify(dir, db_id_label.as_deref())
+            let flags = ParsedFlags::parse(&args[2..], &["--db-id"], &[])?;
+            verify::run_verify(dir, flags.get("--db-id"))
         }
         "profile" => {
             let dir = args
                 .get(1)
                 .ok_or_else(|| "usage: axiom profile <dir> [--db-id <label>]".to_owned())?;
-            let db_id_label = parse_flag_value(&args[2..], "--db-id")?;
-            profile::run_profile(dir, db_id_label.as_deref())
+            let flags = ParsedFlags::parse(&args[2..], &["--db-id"], &[])?;
+            profile::run_profile(dir, flags.get("--db-id"))
         }
         "compact" => {
             let dir = args
                 .get(1)
                 .ok_or_else(|| "usage: axiom compact <dir> [--db-id <label>]".to_owned())?;
-            let db_id_label = parse_flag_value(&args[2..], "--db-id")?;
-            compact::run_compact(dir, db_id_label.as_deref())
+            let flags = ParsedFlags::parse(&args[2..], &["--db-id"], &[])?;
+            compact::run_compact(dir, flags.get("--db-id"))
         }
         "blob" => {
             let sub = args
@@ -97,8 +125,8 @@ fn run() -> Result<(), String> {
                     let file = args.get(3).ok_or_else(|| {
                         "usage: axiom blob put <dir> <file> [--db-id <label>]".to_owned()
                     })?;
-                    let db_id_label = parse_flag_value(&args[4..], "--db-id")?;
-                    blob::run_blob_put(dir, file, db_id_label.as_deref())
+                    let flags = ParsedFlags::parse(&args[4..], &["--db-id"], &[])?;
+                    blob::run_blob_put(dir, file, flags.get("--db-id"))
                 }
                 "get" => {
                     let dir = args.get(2).ok_or_else(|| {
@@ -113,8 +141,8 @@ fn run() -> Result<(), String> {
                         "usage: axiom blob get <dir> <sha256_hex> <out_file> [--db-id <label>]"
                             .to_owned()
                     })?;
-                    let db_id_label = parse_flag_value(&args[5..], "--db-id")?;
-                    blob::run_blob_get(dir, hex, out, db_id_label.as_deref())
+                    let flags = ParsedFlags::parse(&args[5..], &["--db-id"], &[])?;
+                    blob::run_blob_get(dir, hex, out, flags.get("--db-id"))
                 }
                 other => Err(format!(
                     "unknown blob subcommand '{other}' (expected put|get)"
@@ -125,21 +153,18 @@ fn run() -> Result<(), String> {
             let dir = args.get(1).ok_or_else(|| {
                 "usage: axiom serve <dir> [--addr 127.0.0.1:7420] [--db-id <label>]".to_owned()
             })?;
-            let addr = parse_flag_value(&args[2..], "--addr")?
-                .unwrap_or_else(|| "127.0.0.1:7420".to_owned());
-            let db_id_label = parse_flag_value(&args[2..], "--db-id")?;
-            serve::run_serve(dir, &addr, db_id_label.as_deref())
+            let flags = ParsedFlags::parse(&args[2..], &["--addr", "--db-id"], &[])?;
+            let addr = flags.get("--addr").unwrap_or("127.0.0.1:7420");
+            serve::run_serve(dir, addr, flags.get("--db-id"))
         }
         "studio" => {
             let dir = args.get(1).ok_or_else(|| {
                 "usage: axiom studio <dir> [--addr 127.0.0.1:7421] [--db-id <label>] [--demo]"
                     .to_owned()
             })?;
-            let addr = parse_flag_value(&args[2..], "--addr")?
-                .unwrap_or_else(|| "127.0.0.1:7421".to_owned());
-            let db_id_label = parse_flag_value(&args[2..], "--db-id")?;
-            let demo = args[2..].iter().any(|a| a == "--demo");
-            studio::run_studio(dir, &addr, db_id_label.as_deref(), demo)
+            let flags = ParsedFlags::parse(&args[2..], &["--addr", "--db-id"], &["--demo"])?;
+            let addr = flags.get("--addr").unwrap_or("127.0.0.1:7421");
+            studio::run_studio(dir, addr, flags.get("--db-id"), flags.has("--demo"))
         }
         "query" => {
             let dir = args
@@ -148,15 +173,15 @@ fn run() -> Result<(), String> {
             let aql = args
                 .get(2)
                 .ok_or_else(|| "usage: axiom query <dir> \"<AQL>\" [--db-id <label>]".to_owned())?;
-            let db_id_label = parse_flag_value(&args[3..], "--db-id")?;
-            query::run_query(dir, aql, db_id_label.as_deref())
+            let flags = ParsedFlags::parse(&args[3..], &["--db-id"], &[])?;
+            query::run_query(dir, aql, flags.get("--db-id"))
         }
         "repl" => {
             let dir = args
                 .get(1)
                 .ok_or_else(|| "usage: axiom repl <dir> [--db-id <label>]".to_owned())?;
-            let db_id_label = parse_flag_value(&args[2..], "--db-id")?;
-            repl::run_repl(dir, db_id_label.as_deref())
+            let flags = ParsedFlags::parse(&args[2..], &["--db-id"], &[])?;
+            repl::run_repl(dir, flags.get("--db-id"))
         }
         "sync" => {
             let dir = args.get(1).ok_or_else(|| {
@@ -168,18 +193,19 @@ fn run() -> Result<(), String> {
             let frame = args.get(3).ok_or_else(|| {
                 "usage: axiom sync <dir> <remote_addr> <frame> [--db-id <label>]".to_owned()
             })?;
-            let db_id_label = parse_flag_value(&args[4..], "--db-id")?;
-            sync::run_sync(dir, remote, frame, db_id_label.as_deref())
+            let flags = ParsedFlags::parse(&args[4..], &["--db-id"], &[])?;
+            sync::run_sync(dir, remote, frame, flags.get("--db-id"))
         }
         "bench" => {
-            let count = match parse_flag_value(&args[1..], "--count")? {
+            let flags = ParsedFlags::parse(&args[1..], &["--count", "--mode"], &[])?;
+            let count = match flags.get("--count") {
                 Some(raw) => raw
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --count value: {raw}"))?,
                 None => 1_000,
             };
-            let mode = parse_flag_value(&args[1..], "--mode")?.unwrap_or_else(|| "mem".to_owned());
-            let use_os_vfs = match mode.as_str() {
+            let mode = flags.get("--mode").unwrap_or("mem");
+            let use_os_vfs = match mode {
                 "mem" => false,
                 "os" => true,
                 other => return Err(format!("invalid --mode value '{other}' (expected mem|os)")),
@@ -187,13 +213,14 @@ fn run() -> Result<(), String> {
             bench::run_bench(count, use_os_vfs)
         }
         "sim" => {
-            let seeds = match parse_flag_value(&args[1..], "--seeds")? {
+            let flags = ParsedFlags::parse(&args[1..], &["--seeds", "--steps"], &[])?;
+            let seeds = match flags.get("--seeds") {
                 Some(raw) => raw
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --seeds value: {raw}"))?,
                 None => 100,
             };
-            let steps = match parse_flag_value(&args[1..], "--steps")? {
+            let steps = match flags.get("--steps") {
                 Some(raw) => raw
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --steps value: {raw}"))?,

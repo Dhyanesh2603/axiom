@@ -13,6 +13,9 @@ use crate::error::StorageError;
 /// All paths are relative filenames inside the database root directory.
 pub trait Vfs: Clone {
     fn read_all(&self, path: &str) -> Result<Vec<u8>, StorageError>;
+    fn file_len(&self, path: &str) -> Result<u64, StorageError> {
+        self.read_all(path).map(|b| b.len() as u64)
+    }
     fn write_all(&self, path: &str, data: &[u8]) -> Result<(), StorageError>;
     fn append(&self, path: &str, data: &[u8]) -> Result<(), StorageError>;
     fn truncate(&self, path: &str, len: u64) -> Result<(), StorageError>;
@@ -53,6 +56,10 @@ impl Vfs for OsVfs {
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)?;
         Ok(buf)
+    }
+
+    fn file_len(&self, path: &str) -> Result<u64, StorageError> {
+        Ok(fs::metadata(self.resolve(path))?.len())
     }
 
     fn write_all(&self, path: &str, data: &[u8]) -> Result<(), StorageError> {
@@ -228,6 +235,15 @@ impl Vfs for MemVfs {
             .get(path)
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         Ok(st.live_inodes.get(&ino).cloned().unwrap_or_default())
+    }
+
+    fn file_len(&self, path: &str) -> Result<u64, StorageError> {
+        let st = self.state.lock().expect("memvfs lock");
+        let &ino = st
+            .live_dir
+            .get(path)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        Ok(st.live_inodes.get(&ino).map_or(0, |b| b.len() as u64))
     }
 
     fn write_all(&self, path: &str, data: &[u8]) -> Result<(), StorageError> {

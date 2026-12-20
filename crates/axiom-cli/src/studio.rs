@@ -1,9 +1,11 @@
 //! `axiom studio <dir> [--addr 127.0.0.1:7421] [--db-id <label>] [--demo]`
 //! Zero-dependency HTTP/1.1 + dark-mode web UI for interactively exploring Axiom stores.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,7 +18,18 @@ use axiom_query::{QueryEngine, QueryResult};
 use axiom_storage::{OsVfs, load_latest_manifest};
 
 const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADER_BYTES: usize = 32 * 1024;
+const MAX_HEADERS: usize = 64;
+const MAX_STUDIO_CONNS: usize = 32;
 static APPEND_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct ConnSlotGuard(Arc<AtomicUsize>);
+impl Drop for ConnSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 pub fn run_studio(
     dir: &str,
@@ -49,15 +62,28 @@ pub fn run_studio(
     }
     println!("Press Ctrl+C to stop.");
 
+    let active_conns = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
-        let Ok(stream) = stream else {
-            continue;
+        let stream = match stream {
+            Ok(s) => s,
+            Err(_) => {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
         };
+        if active_conns.load(Ordering::Acquire) >= MAX_STUDIO_CONNS {
+            drop(stream);
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        active_conns.fetch_add(1, Ordering::AcqRel);
+        let guard = ConnSlotGuard(Arc::clone(&active_conns));
         let db_c = db.clone();
         let dir_c = dir.to_owned();
         let db_id_str = format!("{db_id}");
         thread::spawn(move || {
-            let _ = handle_http(stream, &db_c, &dir_c, &db_id_str);
+            let _slot = guard;
+            let _ = handle_http(stream, &db_c, &dir_c, &db_id_str, bound);
         });
     }
     Ok(())
@@ -138,25 +164,65 @@ fn seed_demo_if_empty(db: &ConcurrentAxiom<OsVfs>) -> Result<(), String> {
     })
 }
 
+fn read_bounded_line(
+    reader: &mut BufReader<TcpStream>,
+    max_len: usize,
+) -> Result<Option<String>, ()> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((max_len as u64) + 1);
+    let n = limited.read_until(b'\n', &mut buf).map_err(|_| ())?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_len {
+        return Err(());
+    }
+    String::from_utf8(buf).map(Some).map_err(|_| ())
+}
+
+fn is_allowed_host(host: &str, bound: SocketAddr) -> bool {
+    let host_lc = host.trim().to_ascii_lowercase();
+    let port = bound.port();
+    if bound.ip().is_loopback() {
+        host_lc == format!("127.0.0.1:{port}")
+            || host_lc == format!("localhost:{port}")
+            || host_lc == format!("[::1]:{port}")
+            || host_lc == bound.to_string().to_ascii_lowercase()
+    } else {
+        host_lc == bound.to_string().to_ascii_lowercase()
+    }
+}
+
+fn is_allowed_origin(origin: &str, bound: SocketAddr) -> bool {
+    let Some(rest) = origin.trim().strip_prefix("http://") else {
+        return false;
+    };
+    is_allowed_host(rest.trim_end_matches('/'), bound)
+}
+
 fn handle_http(
     stream: TcpStream,
     db: &ConcurrentAxiom<OsVfs>,
     dir: &str,
     db_id_str: &str,
+    bound: SocketAddr,
 ) -> Result<(), String> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut writer = stream;
 
-    let mut request_line = String::new();
-    if reader
-        .read_line(&mut request_line)
-        .map_err(|e| e.to_string())?
-        == 0
-    {
-        return Ok(());
-    }
+    let request_line = match read_bounded_line(&mut reader, MAX_REQUEST_LINE_BYTES) {
+        Ok(Some(line)) => line,
+        Ok(None) => return Ok(()),
+        Err(()) => {
+            return write_json(
+                &mut writer,
+                "414 URI Too Long",
+                r#"{"ok":false,"error":"request line invalid or too long"}"#,
+            );
+        }
+    };
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
         return write_json(
@@ -168,20 +234,95 @@ fn handle_http(
     let method = parts[0];
     let path = parts[1].split('?').next().unwrap_or(parts[1]);
 
-    let mut content_length = 0usize;
+    let mut content_length: Option<usize> = None;
+    let mut host_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
+    let mut content_type: Option<String> = None;
+    let mut header_bytes = 0usize;
+    let mut header_count = 0usize;
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+        let line = match read_bounded_line(&mut reader, MAX_HEADER_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(()) => {
+                return write_json(
+                    &mut writer,
+                    "431 Request Header Fields Too Large",
+                    r#"{"ok":false,"error":"header too large or invalid UTF-8"}"#,
+                );
+            }
+        };
+        if line == "\r\n" || line == "\n" {
             break;
         }
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-        {
-            content_length = v.trim().parse::<usize>().unwrap_or(0);
+        header_count += 1;
+        header_bytes = header_bytes.saturating_add(line.len());
+        if header_count > MAX_HEADERS || header_bytes > MAX_HEADER_BYTES {
+            return write_json(
+                &mut writer,
+                "431 Request Header Fields Too Large",
+                r#"{"ok":false,"error":"too many headers"}"#,
+            );
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("transfer-encoding") {
+                return write_json(
+                    &mut writer,
+                    "501 Not Implemented",
+                    r#"{"ok":false,"error":"transfer-encoding not supported"}"#,
+                );
+            } else if key.eq_ignore_ascii_case("content-length") {
+                let parsed = match val.parse::<usize>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        return write_json(
+                            &mut writer,
+                            "400 Bad Request",
+                            r#"{"ok":false,"error":"invalid Content-Length header"}"#,
+                        );
+                    }
+                };
+                if content_length.is_some() {
+                    return write_json(
+                        &mut writer,
+                        "400 Bad Request",
+                        r#"{"ok":false,"error":"duplicate Content-Length header"}"#,
+                    );
+                }
+                content_length = Some(parsed);
+            } else if key.eq_ignore_ascii_case("host") {
+                host_header = Some(val.to_owned());
+            } else if key.eq_ignore_ascii_case("origin") {
+                origin_header = Some(val.to_owned());
+            } else if key.eq_ignore_ascii_case("content-type") {
+                content_type = Some(val.to_owned());
+            }
         }
     }
-    if content_length > MAX_HTTP_BODY_BYTES {
+
+    if let Some(ref host) = host_header
+        && !is_allowed_host(host, bound)
+    {
+        return write_json(
+            &mut writer,
+            "403 Forbidden",
+            r#"{"ok":false,"error":"disallowed Host header"}"#,
+        );
+    }
+    if let Some(ref origin) = origin_header
+        && !is_allowed_origin(origin, bound)
+    {
+        return write_json(
+            &mut writer,
+            "403 Forbidden",
+            r#"{"ok":false,"error":"cross-origin request blocked"}"#,
+        );
+    }
+
+    let body_len = content_length.unwrap_or(0);
+    if body_len > MAX_HTTP_BODY_BYTES {
         return write_json(
             &mut writer,
             "413 Payload Too Large",
@@ -189,11 +330,35 @@ fn handle_http(
         );
     }
 
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
+    let mut body = vec![0u8; body_len];
+    if body_len > 0 {
         reader.read_exact(&mut body).map_err(|e| e.to_string())?;
     }
-    let body_str = String::from_utf8_lossy(&body);
+    let body_str = match std::str::from_utf8(&body) {
+        Ok(s) => s,
+        Err(_) => {
+            return write_json(
+                &mut writer,
+                "400 Bad Request",
+                r#"{"ok":false,"error":"request body must be valid UTF-8"}"#,
+            );
+        }
+    };
+
+    if method == "POST" {
+        let is_json = content_type.as_deref().is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"))
+        });
+        if !is_json {
+            return write_json(
+                &mut writer,
+                "415 Unsupported Media Type",
+                r#"{"ok":false,"error":"POST endpoints require Content-Type: application/json"}"#,
+            );
+        }
+    }
 
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => write_response(
@@ -210,13 +375,31 @@ fn handle_http(
             write_json(&mut writer, "200 OK", &json)
         }
         ("POST", "/api/query") => {
-            let aql =
-                extract_json_string(&body_str, "aql").unwrap_or_else(|| body_str.trim().to_owned());
+            let obj = match parse_json_object(body_str) {
+                Ok(o) => o,
+                Err(msg) => {
+                    return write_json(
+                        &mut writer,
+                        "400 Bad Request",
+                        &format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&msg)),
+                    );
+                }
+            };
+            let aql = match obj.get("aql") {
+                Some(JsonVal::Str(s)) => s.clone(),
+                _ => {
+                    return write_json(
+                        &mut writer,
+                        "400 Bad Request",
+                        r#"{"ok":false,"error":"JSON body must contain string field 'aql'"}"#,
+                    );
+                }
+            };
             let (status, json) = run_query_json(db, &aql);
             write_json(&mut writer, status, &json)
         }
         ("POST", "/api/append") => {
-            let (status, json) = run_append_json(db, &body_str);
+            let (status, json) = run_append_json(db, body_str);
             write_json(&mut writer, status, &json)
         }
         ("POST", "/api/compact") => {
@@ -379,18 +562,86 @@ fn run_query_json(db: &ConcurrentAxiom<OsVfs>, aql: &str) -> (&'static str, Stri
 }
 
 fn run_append_json(db: &ConcurrentAxiom<OsVfs>, body: &str) -> (&'static str, String) {
-    let kind_label = extract_json_string(body, "kind")
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "sale".to_owned());
-    let subject = extract_json_string(body, "subject")
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
+    let obj = match parse_json_object(body) {
+        Ok(o) => o,
+        Err(msg) => {
+            return (
+                "400 Bad Request",
+                format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&msg)),
+            );
+        }
+    };
+    let kind_label = match obj.get("kind") {
+        Some(JsonVal::Str(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+        Some(JsonVal::Str(_)) | Some(JsonVal::Null) | None => "sale".to_owned(),
+        _ => {
+            return (
+                "400 Bad Request",
+                r#"{"ok":false,"error":"field 'kind' must be a string"}"#.to_owned(),
+            );
+        }
+    };
+    let subject = match obj.get("subject") {
+        Some(JsonVal::Str(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+        Some(JsonVal::Str(_)) | Some(JsonVal::Null) | None => {
             let seq = APPEND_SEQ.fetch_add(1, Ordering::Relaxed);
             format!("item-{seq}")
-        });
-    let dept = extract_json_string(body, "dept").unwrap_or_default();
-    let amount_opt = extract_json_i64(body, "amount");
-    let value_str = extract_json_string(body, "value").unwrap_or_default();
+        }
+        _ => {
+            return (
+                "400 Bad Request",
+                r#"{"ok":false,"error":"field 'subject' must be a string"}"#.to_owned(),
+            );
+        }
+    };
+    let dept = match obj.get("dept") {
+        Some(JsonVal::Str(s)) => s.clone(),
+        Some(JsonVal::Null) | None => String::new(),
+        _ => {
+            return (
+                "400 Bad Request",
+                r#"{"ok":false,"error":"field 'dept' must be a string"}"#.to_owned(),
+            );
+        }
+    };
+    let amount_opt = match obj.get("amount") {
+        None | Some(JsonVal::Null) => None,
+        Some(JsonVal::Num(raw)) => match raw.parse::<i64>() {
+            Ok(v) => Some(v),
+            Err(_) => {
+                return (
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"field 'amount' must be a valid int64"}"#.to_owned(),
+                );
+            }
+        },
+        Some(JsonVal::Str(s)) if s.trim().is_empty() => None,
+        Some(JsonVal::Str(s)) => match s.trim().parse::<i64>() {
+            Ok(v) => Some(v),
+            Err(_) => {
+                return (
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"field 'amount' must be a valid int64"}"#.to_owned(),
+                );
+            }
+        },
+        _ => {
+            return (
+                "400 Bad Request",
+                r#"{"ok":false,"error":"field 'amount' must be an int64"}"#.to_owned(),
+            );
+        }
+    };
+    let value_str = match obj.get("value") {
+        Some(JsonVal::Str(s)) => s.clone(),
+        Some(JsonVal::Null) | None => String::new(),
+        _ => {
+            return (
+                "400 Bad Request",
+                r#"{"ok":false,"error":"field 'value' must be a string"}"#.to_owned(),
+            );
+        }
+    };
 
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -511,7 +762,7 @@ fn write_response(
     body: &[u8],
 ) -> Result<(), String> {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
         body.len()
     );
     writer
@@ -540,62 +791,281 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn extract_json_string(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let idx = json.find(&needle)?;
-    let rest = json[idx + needle.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    if !rest.starts_with('"') {
-        return None;
-    }
-    let mut chars = rest[1..].chars();
-    let mut out = String::new();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                '/' => out.push('/'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                'u' => {
-                    let mut hex = String::with_capacity(4);
-                    for _ in 0..4 {
-                        hex.push(chars.next()?);
-                    }
-                    if let Ok(code) = u32::from_str_radix(&hex, 16)
-                        && let Some(ch) = char::from_u32(code)
-                    {
-                        out.push(ch);
-                    }
-                }
-                other => out.push(other),
-            },
-            other => out.push(other),
-        }
-    }
-    None
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JsonVal {
+    Str(String),
+    Num(String),
+    Bool(bool),
+    Null,
+    Other,
 }
 
-fn extract_json_i64(json: &str, key: &str) -> Option<i64> {
-    let needle = format!("\"{key}\"");
-    let idx = json.find(&needle)?;
-    let rest = json[idx + needle.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    if let Some(stripped) = rest.strip_prefix('"') {
-        let end = stripped.find('"')?;
-        return stripped[..end].trim().parse::<i64>().ok();
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
     }
-    let token_len = rest
-        .bytes()
-        .take_while(|b| b.is_ascii_digit() || *b == b'-')
-        .count();
-    if token_len == 0 {
-        return None;
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
     }
-    rest[..token_len].parse::<i64>().ok()
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_root_object(&mut self) -> Result<BTreeMap<String, JsonVal>, String> {
+        self.skip_ws();
+        if self.peek() != Some(b'{') {
+            return Err("expected JSON object".to_owned());
+        }
+        self.pos += 1;
+        let mut map = BTreeMap::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.skip_ws();
+            if self.pos != self.bytes.len() {
+                return Err("trailing characters after JSON object".to_owned());
+            }
+            return Ok(map);
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err("expected ':' after JSON object key".to_owned());
+            }
+            self.pos += 1;
+            self.skip_ws();
+            let val = self.parse_value(0)?;
+            map.insert(key, val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err("expected ',' or '}' in JSON object".to_owned()),
+            }
+        }
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return Err("trailing characters after JSON object".to_owned());
+        }
+        Ok(map)
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonVal, String> {
+        if depth > 32 {
+            return Err("JSON nesting depth exceeded".to_owned());
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') => self.parse_string().map(JsonVal::Str),
+            Some(b'-' | b'0'..=b'9') => self.parse_number().map(JsonVal::Num),
+            Some(b't') => self.parse_lit(b"true").map(|()| JsonVal::Bool(true)),
+            Some(b'f') => self.parse_lit(b"false").map(|()| JsonVal::Bool(false)),
+            Some(b'n') => self.parse_lit(b"null").map(|()| JsonVal::Null),
+            Some(b'{') => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Ok(JsonVal::Other);
+                }
+                loop {
+                    self.skip_ws();
+                    let _ = self.parse_string()?;
+                    self.skip_ws();
+                    if self.peek() != Some(b':') {
+                        return Err("expected ':' in nested object".to_owned());
+                    }
+                    self.pos += 1;
+                    let _ = self.parse_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(JsonVal::Other);
+                        }
+                        _ => return Err("malformed nested JSON object".to_owned()),
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Ok(JsonVal::Other);
+                }
+                loop {
+                    let _ = self.parse_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(JsonVal::Other);
+                        }
+                        _ => return Err("malformed JSON array".to_owned()),
+                    }
+                }
+            }
+            _ => Err("unexpected token in JSON".to_owned()),
+        }
+    }
+
+    fn parse_lit(&mut self, lit: &[u8]) -> Result<(), String> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err("invalid JSON literal".to_owned())
+        }
+    }
+
+    fn parse_number(&mut self) -> Result<String, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let d_start = self.pos;
+        while let Some(b'0'..=b'9') = self.peek() {
+            self.pos += 1;
+        }
+        if self.pos == d_start {
+            return Err("invalid JSON number".to_owned());
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            let f_start = self.pos;
+            while let Some(b'0'..=b'9') = self.peek() {
+                self.pos += 1;
+            }
+            if self.pos == f_start {
+                return Err("invalid JSON fractional number".to_owned());
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let e_start = self.pos;
+            while let Some(b'0'..=b'9') = self.peek() {
+                self.pos += 1;
+            }
+            if self.pos == e_start {
+                return Err("invalid JSON exponent".to_owned());
+            }
+        }
+        let raw = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid UTF-8 in JSON number".to_owned())?;
+        Ok(raw.to_owned())
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        let slice = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .ok_or_else(|| "truncated \\u escape".to_owned())?;
+        let s = std::str::from_utf8(slice).map_err(|_| "invalid \\u escape".to_owned())?;
+        let code =
+            u16::from_str_radix(s, 16).map_err(|_| "invalid hex in \\u escape".to_owned())?;
+        self.pos += 4;
+        Ok(code)
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.peek() != Some(b'"') {
+            return Err("expected JSON string".to_owned());
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = *self
+                    .bytes
+                    .get(self.pos)
+                    .ok_or_else(|| "unterminated escape sequence".to_owned())?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000c}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                return Err("missing low surrogate".to_owned());
+                            }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err("invalid low surrogate".to_owned());
+                            }
+                            let scalar = 0x10000
+                                + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                            let ch = char::from_u32(scalar)
+                                .ok_or_else(|| "invalid unicode scalar".to_owned())?;
+                            out.push(ch);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err("unpaired low surrogate".to_owned());
+                        } else {
+                            let ch = char::from_u32(u32::from(code))
+                                .ok_or_else(|| "invalid unicode scalar".to_owned())?;
+                            out.push(ch);
+                        }
+                    }
+                    _ => return Err("invalid JSON escape character".to_owned()),
+                }
+            } else if b < 0x20 {
+                return Err("unescaped control character in JSON string".to_owned());
+            } else if b < 0x80 {
+                out.push(b as char);
+                self.pos += 1;
+            } else {
+                let tail = std::str::from_utf8(&self.bytes[self.pos..])
+                    .map_err(|_| "invalid UTF-8 in JSON string".to_owned())?;
+                let ch = tail
+                    .chars()
+                    .next()
+                    .ok_or_else(|| "unterminated UTF-8 sequence".to_owned())?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err("unterminated JSON string".to_owned())
+    }
+}
+
+fn parse_json_object(input: &str) -> Result<BTreeMap<String, JsonVal>, String> {
+    JsonParser::new(input).parse_root_object()
 }
 
 const STUDIO_HTML: &str = r##"<!doctype html>
@@ -938,7 +1408,11 @@ ORDER BY ?d ASC</textarea>
     document.getElementById("compact-btn").addEventListener("click", async () => {
       setBanner("compact-banner", "", "");
       try {
-        const res = await fetch("/api/compact", { method: "POST" });
+        const res = await fetch("/api/compact", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}"
+        });
         const data = await res.json();
         if (!data.ok) {
           setBanner("compact-banner", "err", data.error || "Compaction failed");
@@ -967,13 +1441,116 @@ mod tests {
     use super::*;
 
     #[test]
-    fn json_helpers_parse_escaped_strings_and_integers() {
-        let body = r#"{"aql":"FIND ?d WHERE (kind: \"sale\")","amount":42}"#;
+    fn json_parser_handles_nested_keys_escapes_surrogates_and_rejects_bad_input() {
+        let body = r#"{"kind":"dept","dept":"books","nested":{"dept":"wrong"},"aql":"FIND ?d WHERE (kind: \"sale\")","emoji":"\uD83D\uDE00","amount":-15}"#;
+        let obj = parse_json_object(body).unwrap();
+        assert_eq!(obj.get("dept"), Some(&JsonVal::Str("books".to_owned())));
         assert_eq!(
-            extract_json_string(body, "aql").as_deref(),
-            Some(r#"FIND ?d WHERE (kind: "sale")"#)
+            obj.get("aql"),
+            Some(&JsonVal::Str(r#"FIND ?d WHERE (kind: "sale")"#.to_owned()))
         );
-        assert_eq!(extract_json_i64(body, "amount"), Some(42));
-        assert_eq!(extract_json_i64(r#"{"amount":"-15"}"#, "amount"), Some(-15));
+        assert_eq!(obj.get("emoji"), Some(&JsonVal::Str("😀".to_owned())));
+        assert_eq!(obj.get("amount"), Some(&JsonVal::Num("-15".to_owned())));
+        assert!(parse_json_object(r#"{"aql":123} trailing"#).is_err());
+        assert!(parse_json_object("not-json").is_err());
+        assert!(is_allowed_host(
+            "127.0.0.1:7421",
+            "127.0.0.1:7421".parse().unwrap()
+        ));
+        assert!(!is_allowed_host(
+            "evil.example:7421",
+            "127.0.0.1:7421".parse().unwrap()
+        ));
+        assert!(!is_allowed_origin(
+            "https://evil.example",
+            "127.0.0.1:7421".parse().unwrap()
+        ));
+    }
+
+    #[test]
+    fn studio_http_enforces_security_headers_csrf_json_and_exact_explain_rows() {
+        let dir = std::env::temp_dir().join(format!(
+            "axiom-studio-http-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let vfs = OsVfs::open(&dir).unwrap();
+        let db = ConcurrentAxiom::open(vfs, EngineConfig::new(Identity::from_label("db:st-test")))
+            .unwrap();
+        seed_demo_if_empty(&db).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let db_srv = db.clone();
+        let dir_str = dir.to_string_lossy().into_owned();
+        let srv = thread::spawn(move || {
+            for _ in 0..7 {
+                let (stream, _) = listener.accept().unwrap();
+                let _ = handle_http(stream, &db_srv, &dir_str, "db:st-test", addr);
+            }
+        });
+
+        let send_raw = |raw: &str| -> String {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(raw.as_bytes()).unwrap();
+            s.flush().unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        // 1. DNS rebinding Host rejected (403).
+        let r1 = send_raw("GET /api/profile HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+        assert!(r1.starts_with("HTTP/1.1 403"), "r1={r1}");
+
+        // 2. Cross-origin POST rejected (403).
+        let r2 = send_raw(&format!(
+            "POST /api/compact HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+        ));
+        assert!(r2.starts_with("HTTP/1.1 403"), "r2={r2}");
+
+        // 3. POST without Content-Type: application/json rejected (415).
+        let r3 = send_raw(&format!(
+            "POST /api/compact HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\n\r\n"
+        ));
+        assert!(r3.starts_with("HTTP/1.1 415"), "r3={r3}");
+
+        // 4. EXPLAIN reports exact est_rows=8 for kind='sale' (not total 12).
+        let q_body = r#"{"aql":"EXPLAIN FIND ?d, COUNT(?s) IN \"main\" WHERE (kind: \"sale\", subject: ?s, dept: ?d) GROUP BY ?d"}"#;
+        let r4 = send_raw(&format!(
+            "POST /api/query HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{q_body}",
+            q_body.len()
+        ));
+        assert!(r4.starts_with("HTTP/1.1 200"), "r4={r4}");
+        assert!(r4.contains("est_rows=8"), "expected est_rows=8, got: {r4}");
+        assert!(r4.contains("X-Content-Type-Options: nosniff"));
+        assert!(r4.contains("X-Frame-Options: DENY"));
+
+        // 5. Invalid amount rejected with 400 (never silently dropped).
+        let bad_app = r#"{"kind":"sale","subject":"s-bad","dept":"books","amount":"abc"}"#;
+        let r5 = send_raw(&format!(
+            "POST /api/append HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_app}",
+            bad_app.len()
+        ));
+        assert!(r5.starts_with("HTTP/1.1 400"), "r5={r5}");
+
+        // 6. Valid append where kind value equals another field name ("dept") preserves dept="books".
+        let ok_app = r#"{"kind":"dept","subject":"s-ok","dept":"books","amount":40}"#;
+        let r6 = send_raw(&format!(
+            "POST /api/append HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ok_app}",
+            ok_app.len()
+        ));
+        assert!(r6.starts_with("HTTP/1.1 200"), "r6={r6}");
+
+        // 7. Compact Segments succeeds with Origin + Content-Type: application/json.
+        let r7 = send_raw(&format!(
+            "POST /api/compact HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+        ));
+        assert!(r7.starts_with("HTTP/1.1 200"), "r7={r7}");
+        assert!(r7.contains("\"segments_after\":1"), "r7={r7}");
+
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

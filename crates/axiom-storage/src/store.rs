@@ -13,7 +13,7 @@ use crate::segment::{
     DEFAULT_BLOCK_TARGET_ENTRIES, LoadedSegment, read_segment, segment_filename, write_segment_v2,
 };
 use crate::vfs::Vfs;
-use crate::wal::Wal;
+use crate::wal::{Wal, WalRecovery};
 
 /// Decoded batch recovered from a `WalRecordKind::BatchCommit` record.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,7 +137,57 @@ impl<V: Vfs> StorageManager<V> {
             manifest.wal_epoch,
             manifest.checkpoint_lsn.saturating_add(1),
         )?;
+        let recovered = Self::decode_wal_recovery(&manifest, segments, wal_recovery)?;
+        Ok((Self { vfs, manifest, wal }, recovered))
+    }
 
+    /// Strictly read-only open: never deletes `.tmp` files, never creates/writes manifests or WAL,
+    /// and never truncates corrupt WAL tails. Returns a poisoned WAL handle forbidding writes.
+    pub fn open_readonly(
+        vfs: V,
+        db_id: Identity,
+    ) -> Result<(Self, RecoveredStorage), StorageError> {
+        let manifest = load_latest_manifest(&vfs)?.ok_or_else(|| {
+            StorageError::CorruptManifest("no valid .axman manifest found".to_owned())
+        })?;
+        if manifest.db_id != db_id {
+            return Err(StorageError::DbIdMismatch {
+                expected: db_id.to_string(),
+                found: manifest.db_id.to_string(),
+            });
+        }
+        let mut segments = Vec::with_capacity(manifest.segments.len());
+        for &seg_id in &manifest.segments {
+            segments.push(read_segment(&vfs, seg_id)?);
+        }
+        let wal_recovery = match Wal::inspect_readonly(&vfs, db_id)? {
+            Some(r) => r,
+            None => WalRecovery {
+                header: axiom_codec::WalHeader::new(db_id, manifest.wal_epoch),
+                records: Vec::new(),
+                last_lsn: manifest.checkpoint_lsn,
+                truncated_bytes: 0,
+            },
+        };
+        let wal = Wal::from_readonly(
+            vfs.clone(),
+            db_id,
+            wal_recovery.header.wal_epoch,
+            wal_recovery
+                .last_lsn
+                .saturating_add(1)
+                .max(manifest.checkpoint_lsn.saturating_add(1))
+                .max(1),
+        );
+        let recovered = Self::decode_wal_recovery(&manifest, segments, wal_recovery)?;
+        Ok((Self { vfs, manifest, wal }, recovered))
+    }
+
+    fn decode_wal_recovery(
+        manifest: &Manifest,
+        segments: Vec<LoadedSegment>,
+        wal_recovery: WalRecovery,
+    ) -> Result<RecoveredStorage, StorageError> {
         let mut replayed_batches = Vec::new();
         let mut replayed_frames = Vec::new();
         let mut replayed_merges = Vec::new();
@@ -194,7 +244,7 @@ impl<V: Vfs> StorageManager<V> {
             }
         }
 
-        let recovered = RecoveredStorage {
+        Ok(RecoveredStorage {
             manifest: manifest.clone(),
             segments,
             replayed_batches,
@@ -203,8 +253,7 @@ impl<V: Vfs> StorageManager<V> {
             replayed_drops,
             replayed_ops,
             wal_truncated_bytes: wal_recovery.truncated_bytes,
-        };
-        Ok((Self { vfs, manifest, wal }, recovered))
+        })
     }
 
     pub fn manifest(&self) -> &Manifest {
@@ -369,12 +418,7 @@ impl<V: Vfs> StorageManager<V> {
             .manifest
             .segments
             .iter()
-            .map(|&id| {
-                self.vfs
-                    .read_all(&segment_filename(id))
-                    .map(|b| b.len() as u64)
-                    .unwrap_or(0)
-            })
+            .map(|&id| self.vfs.file_len(&segment_filename(id)).unwrap_or(0))
             .sum();
         if segments_before <= 1 {
             return Ok(CompactionReport {
@@ -388,12 +432,7 @@ impl<V: Vfs> StorageManager<V> {
         }
         let (new_seg_id, _) = self.replace_segments(live_assertions, frames)?;
         let bytes_after = new_seg_id
-            .map(|id| {
-                self.vfs
-                    .read_all(&segment_filename(id))
-                    .map(|b| b.len() as u64)
-                    .unwrap_or(0)
-            })
+            .map(|id| self.vfs.file_len(&segment_filename(id)).unwrap_or(0))
             .unwrap_or(0);
         Ok(CompactionReport {
             segments_before,

@@ -133,13 +133,22 @@ impl<K: Eq + Hash + Clone, V> S3FifoCache<K, V> {
             existing.value = value;
             existing.size_bytes = size_bytes;
             existing.freq = existing.freq.saturating_add(1).min(3);
-            self.bytes_used = self.bytes_used.saturating_sub(old_size) + size_bytes;
+            self.bytes_used = self
+                .bytes_used
+                .saturating_sub(old_size)
+                .saturating_add(size_bytes);
             match q {
                 QueueKind::Small => {
-                    self.small_bytes = self.small_bytes.saturating_sub(old_size) + size_bytes;
+                    self.small_bytes = self
+                        .small_bytes
+                        .saturating_sub(old_size)
+                        .saturating_add(size_bytes);
                 }
                 QueueKind::Main => {
-                    self.main_bytes = self.main_bytes.saturating_sub(old_size) + size_bytes;
+                    self.main_bytes = self
+                        .main_bytes
+                        .saturating_sub(old_size)
+                        .saturating_add(size_bytes);
                 }
             }
             while self.bytes_used > self.total_budget {
@@ -150,7 +159,7 @@ impl<K: Eq + Hash + Clone, V> S3FifoCache<K, V> {
             return;
         }
 
-        while self.bytes_used + size_bytes > self.total_budget {
+        while size_bytes > self.total_budget.saturating_sub(self.bytes_used) {
             if !self.evict_one() {
                 break;
             }
@@ -159,8 +168,8 @@ impl<K: Eq + Hash + Clone, V> S3FifoCache<K, V> {
         if self.ghost_set.remove(&key) {
             self.ghost_hits += 1;
             self.main.push_back(key.clone());
-            self.main_bytes += size_bytes;
-            self.bytes_used += size_bytes;
+            self.main_bytes = self.main_bytes.saturating_add(size_bytes);
+            self.bytes_used = self.bytes_used.saturating_add(size_bytes);
             self.entries.insert(
                 key,
                 CacheEntry {
@@ -172,8 +181,8 @@ impl<K: Eq + Hash + Clone, V> S3FifoCache<K, V> {
             );
         } else {
             self.small.push_back(key.clone());
-            self.small_bytes += size_bytes;
-            self.bytes_used += size_bytes;
+            self.small_bytes = self.small_bytes.saturating_add(size_bytes);
+            self.bytes_used = self.bytes_used.saturating_add(size_bytes);
             self.entries.insert(
                 key,
                 CacheEntry {
@@ -191,16 +200,19 @@ impl<K: Eq + Hash + Clone, V> S3FifoCache<K, V> {
     where
         F: FnMut(&K) -> bool,
     {
+        let mut decisions: std::collections::HashMap<K, bool> = std::collections::HashMap::new();
+        let mut keep_key = |k: &K| *decisions.entry(k.clone()).or_insert_with(|| predicate(k));
+
         let mut removed_bytes = 0usize;
         let mut removed_small = 0usize;
         let mut removed_main = 0usize;
         self.entries.retain(|k, e| {
-            let keep = predicate(k);
+            let keep = keep_key(k);
             if !keep {
-                removed_bytes += e.size_bytes;
+                removed_bytes = removed_bytes.saturating_add(e.size_bytes);
                 match e.queue {
-                    QueueKind::Small => removed_small += e.size_bytes,
-                    QueueKind::Main => removed_main += e.size_bytes,
+                    QueueKind::Small => removed_small = removed_small.saturating_add(e.size_bytes),
+                    QueueKind::Main => removed_main = removed_main.saturating_add(e.size_bytes),
                 }
             }
             keep
@@ -208,10 +220,10 @@ impl<K: Eq + Hash + Clone, V> S3FifoCache<K, V> {
         self.bytes_used = self.bytes_used.saturating_sub(removed_bytes);
         self.small_bytes = self.small_bytes.saturating_sub(removed_small);
         self.main_bytes = self.main_bytes.saturating_sub(removed_main);
-        self.small.retain(|k| predicate(k));
-        self.main.retain(|k| predicate(k));
-        self.ghost.retain(|k| predicate(k));
-        self.ghost_set.retain(|k| predicate(k));
+        self.small.retain(|k| keep_key(k));
+        self.main.retain(|k| keep_key(k));
+        self.ghost.retain(|k| keep_key(k));
+        self.ghost_set.retain(|k| keep_key(k));
     }
 
     fn evict_one(&mut self) -> bool {

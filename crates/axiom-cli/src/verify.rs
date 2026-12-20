@@ -43,7 +43,7 @@ pub fn run_verify(dir: &str, db_id_label: Option<&str>) -> Result<(), String> {
         ));
     }
 
-    let engine = AxiomEngine::open(vfs.clone(), EngineConfig::new(db_id))
+    let engine = AxiomEngine::open_readonly(vfs.clone(), EngineConfig::new(db_id))
         .map_err(|e| format!("engine recovery failed: {e}"))?;
 
     // Verify all external `.axblob` files referenced by live BlobRef assertions.

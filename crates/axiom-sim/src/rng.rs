@@ -49,7 +49,7 @@ impl SimRng {
     /// Returns `true` with approximate probability `num / denom`.
     #[inline]
     pub fn gen_bool(&mut self, num: u64, denom: u64) -> bool {
-        debug_assert!(denom > 0);
+        assert!(denom > 0, "gen_bool denom must be > 0");
         (self.next_u64() % denom) < num
     }
 }

@@ -84,12 +84,20 @@ impl<V: Vfs> BlobStore<V> {
                 reason: "chunk count exceeds u32::MAX".to_owned(),
             })?;
 
-        if self.vfs.exists(&name) && self.get(&digest).is_ok() {
+        if self.vfs.exists(&name)
+            && self.get(&digest).is_ok()
+            && let Ok(existing_bytes) = self.vfs.read_all(&name)
+            && existing_bytes.len() >= BLOB_HEADER_LEN
+        {
+            let existing_chunk_size =
+                u32::from_le_bytes(existing_bytes[8..12].try_into().expect("4 bytes"));
+            let existing_chunk_count =
+                u32::from_le_bytes(existing_bytes[52..56].try_into().expect("4 bytes"));
             return Ok(BlobMeta {
                 sha256: digest,
                 byte_len: data.len() as u64,
-                chunk_size,
-                chunk_count,
+                chunk_size: existing_chunk_size,
+                chunk_count: existing_chunk_count,
                 deduplicated: true,
             });
         }
@@ -189,9 +197,30 @@ impl<V: Vfs> BlobStore<V> {
                 ),
             });
         }
+        let expected_chunks = if total_len == 0 {
+            0u64
+        } else {
+            total_len.div_ceil(u64::from(chunk_size))
+        };
+        if u64::from(chunk_count) != expected_chunks {
+            return Err(StorageError::CorruptBlob {
+                sha256: hex,
+                reason: format!(
+                    "header chunk_count {chunk_count} does not match expected {expected_chunks}"
+                ),
+            });
+        }
         let mut out = Vec::with_capacity(cap);
         for chunk_idx in 0..chunk_count {
             let chunk_len = reader.read_u32_le()? as usize;
+            if chunk_len > chunk_size as usize {
+                return Err(StorageError::CorruptBlob {
+                    sha256: hex,
+                    reason: format!(
+                        "chunk {chunk_idx} length {chunk_len} exceeds chunk_size {chunk_size}"
+                    ),
+                });
+            }
             let chunk = reader.read_slice(chunk_len)?;
             let expected_crc = reader.read_u32_le()?;
             let actual_crc = crc32c(chunk);
@@ -240,11 +269,7 @@ impl<V: Vfs> BlobStore<V> {
             if live_hashes.contains(&hash) {
                 retained_blobs += 1;
             } else {
-                let bytes = self
-                    .vfs
-                    .read_all(&name)
-                    .map(|b| b.len() as u64)
-                    .unwrap_or(0);
+                let bytes = self.vfs.file_len(&name).unwrap_or(0);
                 self.vfs.remove(&name)?;
                 deleted_blobs += 1;
                 reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);

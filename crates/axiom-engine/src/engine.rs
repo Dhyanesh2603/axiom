@@ -119,14 +119,39 @@ impl AxiomEngine<OsVfs> {
         let vfs = OsVfs::open(path)?;
         Self::open(vfs, config)
     }
+
+    /// Strictly read-only open against an existing OS directory (no creation, `.tmp` deletion,
+    /// or WAL truncation).
+    pub fn open_path_readonly(
+        path: impl AsRef<Path>,
+        config: EngineConfig,
+    ) -> Result<Self, EngineError> {
+        let vfs = OsVfs::open(path)?;
+        Self::open_readonly(vfs, config)
+    }
 }
 
 impl<V: Vfs> AxiomEngine<V> {
     /// Opens or creates an Axiom database over any [`Vfs`] backend (`OsVfs` or `MemVfs`).
     pub fn open(vfs: V, config: EngineConfig) -> Result<Self, EngineError> {
+        let (storage, recovered) = StorageManager::open_or_create(vfs.clone(), config.db_id)?;
+        Self::from_storage(vfs, config, storage, recovered)
+    }
+
+    /// Strictly read-only open over any [`Vfs`] backend (never mutates manifest, `.tmp`, or WAL).
+    pub fn open_readonly(vfs: V, config: EngineConfig) -> Result<Self, EngineError> {
+        let (storage, recovered) = StorageManager::open_readonly(vfs.clone(), config.db_id)?;
+        Self::from_storage(vfs, config, storage, recovered)
+    }
+
+    fn from_storage(
+        vfs: V,
+        config: EngineConfig,
+        storage: StorageManager<V>,
+        recovered: axiom_storage::RecoveredStorage,
+    ) -> Result<Self, EngineError> {
         let main_frame = FrameId::from_label("frame:main");
         let default_policy = PolicyId::from_label("policy:default");
-        let (storage, recovered) = StorageManager::open_or_create(vfs.clone(), config.db_id)?;
         let buffer_pool = BufferPool::new(vfs, config.cache_budget_bytes);
 
         let mut assertions = BTreeMap::new();
@@ -199,16 +224,16 @@ impl<V: Vfs> AxiomEngine<V> {
                 }
                 RecoveredWalOp::BatchCommit(batch) => {
                     let mut batch_ids = Vec::with_capacity(batch.assertions.len());
-                    let mut added_assertions = Vec::with_capacity(batch.assertions.len());
+                    let mut apply_ids = Vec::with_capacity(batch.assertions.len());
                     for assertion in batch.assertions {
                         max_ts =
                             Some(max_ts.map_or(assertion.t_assert, |m| m.max(assertion.t_assert)));
                         let aid = assertion.aid;
                         if index.insert(&assertion, &slots) {
-                            added_assertions.push(assertion.clone());
                             assertions.insert(aid, assertion);
                             unsealed_assertions.push(aid);
                         }
+                        apply_ids.push(aid);
                         batch_ids.push(aid);
                     }
                     if let Some(frame) = frames.get_mut(&batch.frame_id) {
@@ -217,8 +242,10 @@ impl<V: Vfs> AxiomEngine<V> {
                         return Err(EngineError::Core(AxiomError::FrameNotFound(batch.frame_id)));
                     }
                     if let Some(cache) = frame_caches.get_mut(&batch.frame_id) {
-                        for assertion in &added_assertions {
-                            apply_assertion_to_cache(&index, cache, assertion);
+                        for aid in apply_ids {
+                            if let Some(assertion) = assertions.get(&aid) {
+                                apply_assertion_to_cache(&index, cache, assertion);
+                            }
                         }
                     }
                 }
@@ -1228,7 +1255,10 @@ impl<V: Vfs> AxiomEngine<V> {
             }
         }
 
-        self.maybe_auto_seal()?;
+        if let Err(seal_err) = self.maybe_auto_seal() {
+            // WAL commit already succeeded durably; do not report committed writes as failed.
+            let _ = seal_err;
+        }
         Ok(())
     }
 
@@ -1513,7 +1543,7 @@ impl<V: Vfs> AxiomEngine<V> {
         );
 
         let mut candidates = Vec::new();
-        let mut max_layer_by_slot: BTreeMap<SlotKey, usize> = BTreeMap::new();
+        let mut active_by_slot: BTreeMap<SlotKey, Vec<(usize, ValidInterval)>> = BTreeMap::new();
         for seq in combined.difference_iter(&combined_superseded) {
             let Some(aid) = self.index.causal.aid_of(seq) else {
                 continue;
@@ -1527,13 +1557,16 @@ impl<V: Vfs> AxiomEngine<V> {
             {
                 continue;
             }
+            if scope.is_some_and(|s| !s.matches(assertion)) {
+                continue;
+            }
             let intro_layer = introducing_layer(&layer_caches, seq);
             let key = self.slots.slot_key_for(assertion);
             if matches!(key, SlotKey::Keyed { .. }) {
-                max_layer_by_slot
+                active_by_slot
                     .entry(key.clone())
-                    .and_modify(|l| *l = (*l).max(intro_layer))
-                    .or_insert(intro_layer);
+                    .or_default()
+                    .push((intro_layer, assertion.t_valid));
             }
             candidates.push((assertion, intro_layer, key));
         }
@@ -1541,11 +1574,13 @@ impl<V: Vfs> AxiomEngine<V> {
         let mut result = Vec::new();
         for (assertion, intro_layer, key) in candidates {
             if matches!(key, SlotKey::Keyed { .. })
-                && max_layer_by_slot.get(&key).copied().unwrap_or(intro_layer) > intro_layer
+                && active_by_slot.get(&key).is_some_and(|entries| {
+                    entries.iter().any(|&(other_layer, other_valid)| {
+                        other_layer > intro_layer
+                            && intervals_conflict(assertion.t_valid, other_valid, effective_valid)
+                    })
+                })
             {
-                continue;
-            }
-            if scope.is_some_and(|s| !s.matches(assertion)) {
                 continue;
             }
             result.push(assertion);
@@ -1789,43 +1824,40 @@ impl<V: Vfs> AxiomEngine<V> {
             if target_diverged.is_empty() || source_diverged.is_empty() {
                 continue;
             }
-            let overlaps = target_diverged.iter().any(|t_id| {
-                source_diverged.iter().any(|s_id| {
-                    intervals_conflict(
-                        self.assertions[t_id].t_valid,
-                        self.assertions[s_id].t_valid,
-                        target_valid_at,
-                    )
-                })
-            });
-            if !overlaps {
-                continue;
-            }
+            let components = overlap_components(
+                &target_diverged,
+                &source_diverged,
+                &self.assertions,
+                target_valid_at,
+            );
             let kind = slot_key.kind();
-            let conflict = SlotConflict {
-                kind,
-                target_assertions: target_diverged.clone(),
-                source_assertions: source_diverged.clone(),
-            };
-            match self.policies.resolve(target_policy, kind) {
-                ResolutionPolicy::Strict => {
-                    has_strict_conflicts = true;
-                    resolutions.push(PlannedResolution::StrictConflict(conflict));
-                }
-                ResolutionPolicy::Coexist => {
-                    resolutions.push(PlannedResolution::Coexist(conflict));
-                }
-                ResolutionPolicy::LastWriteWins => {
-                    let winner = target_diverged
-                        .iter()
-                        .chain(source_diverged.iter())
-                        .copied()
-                        .max_by_key(|id| (self.assertions[id].t_assert, *id))
-                        .expect("non-empty conflict set");
-                    resolutions.push(PlannedResolution::LastWriteWins { conflict, winner });
-                }
-                ResolutionPolicy::Lattice(op) => {
-                    resolutions.push(PlannedResolution::Lattice { conflict, op });
+            let policy = self.policies.resolve(target_policy, kind);
+            for (comp_target, comp_source) in components {
+                let conflict = SlotConflict {
+                    kind,
+                    target_assertions: comp_target.clone(),
+                    source_assertions: comp_source.clone(),
+                };
+                match policy {
+                    ResolutionPolicy::Strict => {
+                        has_strict_conflicts = true;
+                        resolutions.push(PlannedResolution::StrictConflict(conflict));
+                    }
+                    ResolutionPolicy::Coexist => {
+                        resolutions.push(PlannedResolution::Coexist(conflict));
+                    }
+                    ResolutionPolicy::LastWriteWins => {
+                        let winner = comp_target
+                            .iter()
+                            .chain(comp_source.iter())
+                            .copied()
+                            .max_by_key(|id| (self.assertions[id].t_assert, *id))
+                            .expect("non-empty conflict set");
+                        resolutions.push(PlannedResolution::LastWriteWins { conflict, winner });
+                    }
+                    ResolutionPolicy::Lattice(op) => {
+                        resolutions.push(PlannedResolution::Lattice { conflict, op });
+                    }
                 }
             }
         }
@@ -2053,7 +2085,9 @@ impl<V: Vfs> AxiomEngine<V> {
             },
         );
         self.frame_caches.insert(rebased_fid, new_cache);
-        self.maybe_auto_seal()?;
+        if let Err(seal_err) = self.maybe_auto_seal() {
+            let _ = seal_err;
+        }
 
         Ok(RebaseReport {
             branch: branch_id,
@@ -2339,73 +2373,75 @@ impl<V: Vfs> AxiomEngine<V> {
             if target_diverged.is_empty() || source_diverged.is_empty() {
                 continue;
             }
-            let overlaps = target_diverged.iter().any(|t_id| {
-                source_diverged.iter().any(|s_id| {
-                    intervals_conflict(
-                        self.assertions[t_id].t_valid,
-                        self.assertions[s_id].t_valid,
-                        target_valid_at,
-                    )
-                })
-            });
-            if !overlaps {
-                continue;
-            }
-
+            let components = overlap_components(
+                &target_diverged,
+                &source_diverged,
+                &self.assertions,
+                target_valid_at,
+            );
             let kind = slot_key.kind();
-            let conflict = SlotConflict {
-                kind,
-                target_assertions: target_diverged.clone(),
-                source_assertions: source_diverged.clone(),
-            };
+            let policy = self.policies.resolve(target_policy, kind);
+            for (comp_target, comp_source) in components {
+                let conflict = SlotConflict {
+                    kind,
+                    target_assertions: comp_target.clone(),
+                    source_assertions: comp_source.clone(),
+                };
 
-            match self.policies.resolve(target_policy, kind) {
-                ResolutionPolicy::Strict => strict_conflicts.push(conflict),
-                ResolutionPolicy::Coexist => coexisting_conflicts.push(conflict),
-                ResolutionPolicy::LastWriteWins => {
-                    let all_ids: Vec<AssertionId> = target_diverged
-                        .iter()
-                        .chain(source_diverged.iter())
-                        .copied()
-                        .collect();
-                    let winner_id = all_ids
-                        .iter()
-                        .copied()
-                        .max_by_key(|id| (self.assertions[id].t_assert, *id))
-                        .expect("non-empty conflict set");
-                    let winner = &self.assertions[&winner_id];
-                    let w_kind = winner.kind;
-                    let w_bindings = winner.bindings.clone();
-                    let w_valid = winner.t_valid;
-                    let res_hlc = self.next_hlc_after(&all_ids);
-                    let res_aid = AssertionId::for_merge_resolution(target_id, w_kind, &all_ids);
-                    pending_resolutions.push(Assertion {
-                        aid: res_aid,
-                        kind: w_kind,
-                        op: AssertionOp::Assert,
-                        bindings: w_bindings,
-                        supersedes: all_ids.iter().copied().collect(),
-                        causes: all_ids.into_iter().collect(),
-                        t_valid: w_valid,
-                        t_assert: res_hlc,
-                        provenance: merger_provenance,
-                    });
-                }
-                ResolutionPolicy::Lattice(op) => {
-                    let all_ids: Vec<AssertionId> = target_diverged
-                        .iter()
-                        .chain(source_diverged.iter())
-                        .copied()
-                        .collect();
-                    match self.compute_lattice_resolution(
-                        target_id,
-                        &slot_key,
-                        &all_ids,
-                        op,
-                        merger_provenance,
-                    )? {
-                        Some(res) => pending_resolutions.push(res),
-                        None => coexisting_conflicts.push(conflict),
+                match policy {
+                    ResolutionPolicy::Strict => strict_conflicts.push(conflict),
+                    ResolutionPolicy::Coexist => coexisting_conflicts.push(conflict),
+                    ResolutionPolicy::LastWriteWins => {
+                        let all_ids: Vec<AssertionId> = comp_target
+                            .iter()
+                            .chain(comp_source.iter())
+                            .copied()
+                            .collect();
+                        let winner_id = all_ids
+                            .iter()
+                            .copied()
+                            .max_by_key(|id| (self.assertions[id].t_assert, *id))
+                            .expect("non-empty conflict set");
+                        let winner = &self.assertions[&winner_id];
+                        let w_kind = winner.kind;
+                        let w_bindings = winner.bindings.clone();
+                        let w_valid = winner.t_valid;
+                        let res_hlc = self.next_hlc_after(&all_ids);
+                        let res_aid =
+                            AssertionId::for_merge_resolution(target_id, w_kind, &all_ids);
+                        let res = Assertion {
+                            aid: res_aid,
+                            kind: w_kind,
+                            op: AssertionOp::Assert,
+                            bindings: w_bindings,
+                            supersedes: all_ids.iter().copied().collect(),
+                            causes: all_ids.into_iter().collect(),
+                            t_valid: w_valid,
+                            t_assert: res_hlc,
+                            provenance: merger_provenance,
+                        };
+                        res.validate_local()?;
+                        pending_resolutions.push(res);
+                    }
+                    ResolutionPolicy::Lattice(op) => {
+                        let all_ids: Vec<AssertionId> = comp_target
+                            .iter()
+                            .chain(comp_source.iter())
+                            .copied()
+                            .collect();
+                        match self.compute_lattice_resolution(
+                            target_id,
+                            &slot_key,
+                            &all_ids,
+                            op,
+                            merger_provenance,
+                        )? {
+                            Some(res) => {
+                                res.validate_local()?;
+                                pending_resolutions.push(res);
+                            }
+                            None => coexisting_conflicts.push(conflict),
+                        }
                     }
                 }
             }
@@ -2437,7 +2473,9 @@ impl<V: Vfs> AxiomEngine<V> {
             self.frame_caches.insert(target_id, rebuilt);
         }
 
-        self.maybe_auto_seal()?;
+        if let Err(seal_err) = self.maybe_auto_seal() {
+            let _ = seal_err;
+        }
 
         Ok(MergeReport {
             target: target_id,
@@ -3046,7 +3084,12 @@ impl<V: Vfs> AxiomEngine<V> {
                     {
                         continue;
                     }
-                    if introducing_layer(layer_caches, other_seq) > intro_layer {
+                    if scope.is_some_and(|s| !s.matches(other)) {
+                        continue;
+                    }
+                    if introducing_layer(layer_caches, other_seq) > intro_layer
+                        && intervals_conflict(assertion.t_valid, other.t_valid, effective_valid)
+                    {
                         return false;
                     }
                 }
@@ -3405,6 +3448,56 @@ fn introducing_layer(layer_caches: &[&FrameCache], seq: axiom_index::SeqId) -> u
         }
     }
     layer_caches.len().saturating_sub(1)
+}
+
+fn overlap_components(
+    target_diverged: &[AssertionId],
+    source_diverged: &[AssertionId],
+    assertions: &BTreeMap<AssertionId, Assertion>,
+    valid_at: Option<i64>,
+) -> Vec<(Vec<AssertionId>, Vec<AssertionId>)> {
+    let t_len = target_diverged.len();
+    let total = t_len + source_diverged.len();
+    let mut visited = vec![false; total];
+    let mut out = Vec::new();
+    let get_id = |idx: usize| -> AssertionId {
+        if idx < t_len {
+            target_diverged[idx]
+        } else {
+            source_diverged[idx - t_len]
+        }
+    };
+    for start in 0..total {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        let mut queue = vec![start];
+        let mut comp_t = Vec::new();
+        let mut comp_s = Vec::new();
+        while let Some(cur) = queue.pop() {
+            let cur_id = get_id(cur);
+            if cur < t_len {
+                comp_t.push(cur_id);
+            } else {
+                comp_s.push(cur_id);
+            }
+            let cur_valid = assertions[&cur_id].t_valid;
+            for nxt in 0..total {
+                if !visited[nxt] {
+                    let nxt_valid = assertions[&get_id(nxt)].t_valid;
+                    if intervals_conflict(cur_valid, nxt_valid, valid_at) {
+                        visited[nxt] = true;
+                        queue.push(nxt);
+                    }
+                }
+            }
+        }
+        if !comp_t.is_empty() && !comp_s.is_empty() {
+            out.push((comp_t, comp_s));
+        }
+    }
+    out
 }
 
 fn intervals_conflict(a: ValidInterval, b: ValidInterval, valid_at: Option<i64>) -> bool {

@@ -256,16 +256,30 @@ impl Manifest {
             usize::try_from(reader.read_uvarint()?).map_err(|_| CodecError::LengthOverflow)?;
         reader.checked_capacity(seg_count, 8)?;
         let mut segments = Vec::with_capacity(seg_count);
+        let mut seen_segs = std::collections::BTreeSet::new();
         for _ in 0..seg_count {
-            segments.push(reader.read_u64_le()?);
+            let seg_id = reader.read_u64_le()?;
+            if !seen_segs.insert(seg_id) {
+                return Err(CodecError::NonCanonicalOrder {
+                    context: "manifest_segments",
+                });
+            }
+            segments.push(seg_id);
         }
 
         let frame_count =
             usize::try_from(reader.read_uvarint()?).map_err(|_| CodecError::LengthOverflow)?;
         reader.checked_capacity(frame_count, 36)?;
         let mut frames = Vec::with_capacity(frame_count);
+        let mut seen_frames = std::collections::BTreeSet::new();
         for _ in 0..frame_count {
-            frames.push(FrameDescriptor::decode_from(&mut reader)?);
+            let desc = FrameDescriptor::decode_from(&mut reader)?;
+            if !seen_frames.insert(desc.fid) {
+                return Err(CodecError::NonCanonicalOrder {
+                    context: "manifest_frames",
+                });
+            }
+            frames.push(desc);
         }
         reader.finish_exact()?;
 

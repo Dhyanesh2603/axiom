@@ -1,6 +1,7 @@
 //! Unified `MultiAxisIndex` coordinating all four v1 indexes and deterministic rebuild.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axiom_core::{Assertion, AssertionId, SlotSchemaRegistry};
 use axiom_storage::RecoveredStorage;
@@ -11,8 +12,10 @@ use crate::incidence::IncidenceIndex;
 use crate::slot::SlotKeyIndex;
 use crate::vector::VectorIndex;
 
+static NEXT_INDEX_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
 /// Unified index bundle with idempotent insertion and exact recovery rebuild.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct MultiAxisIndex {
     pub identity: IdentityIndex,
     pub incidence: IncidenceIndex,
@@ -20,20 +23,53 @@ pub struct MultiAxisIndex {
     pub slot: SlotKeyIndex,
     pub vector: VectorIndex,
     indexed_assertions: BTreeSet<AssertionId>,
+    instance_id: u64,
     generation: u64,
+}
+
+impl PartialEq for MultiAxisIndex {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+            && self.incidence == other.incidence
+            && self.causal == other.causal
+            && self.slot == other.slot
+            && self.vector == other.vector
+            && self.indexed_assertions == other.indexed_assertions
+            && self.generation == other.generation
+    }
+}
+
+impl Eq for MultiAxisIndex {}
+
+impl Default for MultiAxisIndex {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MultiAxisIndex {
     pub fn new() -> Self {
         Self {
+            identity: IdentityIndex::default(),
+            incidence: IncidenceIndex::default(),
+            causal: CausalDagIndex::default(),
+            slot: SlotKeyIndex::default(),
+            vector: VectorIndex::default(),
+            indexed_assertions: BTreeSet::new(),
+            instance_id: NEXT_INDEX_INSTANCE.fetch_add(1, Ordering::Relaxed),
             generation: 1,
-            ..Self::default()
         }
     }
 
     #[inline]
     pub const fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Unique `(instance_id, generation)` epoch identifying this exact dense `SeqId` mapping.
+    #[inline]
+    pub const fn epoch(&self) -> (u64, u64) {
+        (self.instance_id, self.generation)
     }
 
     #[inline]
@@ -96,6 +132,11 @@ impl MultiAxisIndex {
         }
         for batch in &recovered.replayed_batches {
             for assertion in &batch.assertions {
+                index.insert(assertion, registry);
+            }
+        }
+        for merge in &recovered.replayed_merges {
+            for assertion in &merge.resolution_assertions {
                 index.insert(assertion, registry);
             }
         }
